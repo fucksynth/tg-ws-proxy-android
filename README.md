@@ -1,5 +1,7 @@
 # TG WS Proxy Android
 
+<img src="docs/icon.png" width="96" align="right" alt="TG WS Proxy icon">
+
 [ English | [Русский](README-RU.md) ]
 
 TG WS Proxy is a local MTProto proxy for Telegram on Android. It sends
