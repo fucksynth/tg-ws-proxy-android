@@ -5,8 +5,8 @@
   <img src="https://img.shields.io/badge/Android-SDK_24--36-3DDC84?style=for-the-badge&logo=android&logoColor=white" alt="Android SDK">
   <img src="https://img.shields.io/badge/Rust-1.70+-000000?style=for-the-badge&logo=rust&logoColor=white" alt="Rust Version">
   <img src="https://img.shields.io/badge/Kotlin-Native-7F52FF?style=for-the-badge&logo=kotlin&logoColor=white" alt="Kotlin">
-  <a href="https://github.com/amurcanov/tg-ws-proxy-android/stargazers">
-    <img src="https://img.shields.io/github/stars/amurcanov/tg-ws-proxy-android?style=for-the-badge&logo=github&color=ffca28&labelColor=24292e" alt="Stars">
+  <a href="https://github.com/fucksynth/tg-ws-proxy-android/stargazers">
+    <img src="https://img.shields.io/github/stars/fucksynth/tg-ws-proxy-android?style=for-the-badge&logo=github&color=ffca28&labelColor=24292e" alt="Stars">
   </a>
 </div>
 <br>
@@ -16,6 +16,15 @@
 ---
 
 <img width="972" height="696" alt="MyCollages (5)" src="https://github.com/user-attachments/assets/7c9b9f2a-fc60-4aee-b93d-db950e24555c" />
+
+## Что нового в этом форке
+
+Форк [tg-ws-proxy-android](https://github.com/amurcanov/tg-ws-proxy-android) от amurcanov, который сам портирован с [tg-ws-proxy](https://github.com/Flowseal/tg-ws-proxy) от Flowseal. Спасибо обоим — без них ничего бы не было.
+
+- **Свой Cloudflare Worker.** Можно указать адрес своего воркера (или несколько). Код воркера копируется прямо из приложения, инструкция там же. Воркер пускает только к серверам Telegram, так что чужие им не воспользуются.
+- **Обход блокировок Cloudflare.** Там, где Cloudflare режут по SNI, приложение само перебирает способы подключения: разрез ClientHello, дробление на TLS-записи, SNI в разном регистре, другие порты Cloudflare, «чистые» IP, HTTP. Рабочий способ запоминается, а если перестаёт работать — подбор начинается заново. Есть кнопка «Проверить все способы», которая показывает, что открывается в вашей сети. Root не нужен. Подробности — в [DPI.md](DPI.md).
+- **Новые настройки.** Всё разложено по группам «Маршрут», «Обход блокировок», «Локальный прокси», «Приложение»; у каждого пункта видно текущее значение, редактирование — в отдельных шторках с пояснениями. Английский и русский.
+- **Свой домен CF-прокси** теперь можно задать прямо в интерфейсе.
 
 ## Возможности Android-версии
 
@@ -42,7 +51,7 @@ Telegram Android → Локальный MTProto (по умолчанию 127.0.0
 
 ## Быстрый старт
 
-1. Скачайте актуальный `APK` со **[страницы релизов](https://github.com/amurcanov/tg-ws-proxy-android/releases)**.
+1. Скачайте актуальный `APK` со **[страницы релизов](https://github.com/fucksynth/tg-ws-proxy-android/releases)**.
 2. Установите приложение на ваш Android-смартфон.
 3. Откройте **TG WS Proxy Android**.
 4. Ознакомьтесь со справкой внутри приложения.

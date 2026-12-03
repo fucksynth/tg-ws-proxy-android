@@ -23,6 +23,11 @@ interface ProxyLibrary : Library {
     fun GetSecretWithPrefix(): Pointer?
     fun GetStats(): Pointer?
     fun FreeString(p: Pointer)
+    fun SetDpiConfig(mode: Int, fixedId: String, cleanIps: String)
+    fun DpiProbe(domain: String, isWorker: Int): Pointer?
+    fun CheckWorker(domain: String): Pointer?
+    fun DpiStrategies(): Pointer?
+    fun DpiReset()
 }
 
 object NativeProxy {
@@ -80,6 +85,39 @@ object NativeProxy {
         val res = ptr.getString(0)
         ProxyLibrary.INSTANCE.FreeString(ptr)
         return res
+    }
+
+    /** mode: "off" | "auto" | "fixed" */
+    fun setDpiConfig(mode: String, fixedId: String, cleanIps: String) {
+        val m = when (mode) { "off" -> 0; "fixed" -> 2; else -> 1 }
+        ProxyLibrary.INSTANCE.SetDpiConfig(m, fixedId, cleanIps)
+    }
+
+    /** Блокирующая проверка всех способов обхода; JSON-массив результатов. */
+    fun dpiProbe(domain: String, isWorker: Boolean): String? {
+        val ptr = ProxyLibrary.INSTANCE.DpiProbe(domain, if (isWorker) 1 else 0) ?: return null
+        val res = ptr.getString(0, "UTF-8")
+        ProxyLibrary.INSTANCE.FreeString(ptr)
+        return res
+    }
+
+    /** Блокирующая проверка воркера по всем DC с объёмом; JSON-массив результатов. */
+    fun checkWorker(domain: String): String? {
+        val ptr = ProxyLibrary.INSTANCE.CheckWorker(domain) ?: return null
+        val res = ptr.getString(0, "UTF-8")
+        ProxyLibrary.INSTANCE.FreeString(ptr)
+        return res
+    }
+
+    fun dpiStrategies(): String? {
+        val ptr = ProxyLibrary.INSTANCE.DpiStrategies() ?: return null
+        val res = ptr.getString(0, "UTF-8")
+        ProxyLibrary.INSTANCE.FreeString(ptr)
+        return res
+    }
+
+    fun dpiReset() {
+        ProxyLibrary.INSTANCE.DpiReset()
     }
 
     fun getStats(): String? {

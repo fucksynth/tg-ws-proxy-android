@@ -5,6 +5,8 @@ pub mod faketls;
 pub mod proxy;
 pub mod ws;
 pub mod balancer;
+pub mod desync;
+pub mod dpi;
 
 use config::*;
 use once_cell::sync::OnceCell;
@@ -89,6 +91,9 @@ pub unsafe extern "C" fn StartProxy(
     }
 
     cfproxy::init_cfproxy_domains();
+    dpi::load_winners();
+    dpi::reset_scan_state();
+    dpi::preload_good_ips();
 
     let dc_opt_map: HashMap<i32, String> = parse_cidr_pool(&dc_ips_str);
 
@@ -317,4 +322,54 @@ pub unsafe extern "C" fn FreeString(p: *mut c_char) {
     unsafe {
         let _ = CString::from_raw(p);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Обход DPI
+// ---------------------------------------------------------------------------
+
+/// # Safety
+/// Строки — валидные C-строки или null.
+/// mode: 0 — выкл, 1 — авто, 2 — фиксированный способ `c_fixed_id`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn SetDpiConfig(
+    mode: c_int,
+    c_fixed_id: *const c_char,
+    c_clean_ips: *const c_char,
+) {
+    let fixed = cstr_to_string(c_fixed_id);
+    dpi::DPI_MODE.store(mode.clamp(0, 2), Ordering::Relaxed);
+    dpi::DPI_FIXED.store(
+        dpi::strategy_by_id(fixed.trim()).unwrap_or(0) as i32,
+        Ordering::Relaxed,
+    );
+    dpi::set_clean_ips(&cstr_to_string(c_clean_ips));
+}
+
+/// Проверка всех способов для домена. Блокирующий вызов — звать не из UI-потока.
+/// # Safety
+/// `c_domain` — валидная C-строка.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn DpiProbe(c_domain: *const c_char, is_worker: c_int) -> *mut c_char {
+    let domain = cstr_to_string(c_domain);
+    let res = runtime().block_on(dpi::probe_all(&domain, is_worker != 0));
+    CString::new(res).unwrap_or_default().into_raw()
+}
+
+/// Проверка воркера по всем DC с объёмом; JSON-массив результатов.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn CheckWorker(c_domain: *const c_char) -> *mut c_char {
+    let domain = cstr_to_string(c_domain);
+    let res = runtime().block_on(dpi::check_worker(&domain));
+    CString::new(res).unwrap_or_default().into_raw()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn DpiStrategies() -> *mut c_char {
+    CString::new(dpi::strategies_json()).unwrap_or_default().into_raw()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn DpiReset() {
+    dpi::clear_winners();
 }

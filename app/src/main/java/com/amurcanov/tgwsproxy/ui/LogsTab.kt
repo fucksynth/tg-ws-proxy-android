@@ -13,6 +13,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.Error
@@ -95,6 +96,9 @@ fun LogsTab(settingsStore: SettingsStore) {
                 color = MaterialTheme.colorScheme.onSurface
             )
             Row {
+                IconButton(onClick = { shareLogs(context, scope) }) {
+                    Icon(Icons.Default.Share, contentDescription = stringResource(com.amurcanov.tgwsproxy.R.string.logs_share), tint = MaterialTheme.colorScheme.primary)
+                }
                 IconButton(onClick = { LogManager.clearLogs() }) {
                     Icon(Icons.Default.Delete, contentDescription = stringResource(com.amurcanov.tgwsproxy.R.string.clear), tint = MaterialTheme.colorScheme.primary)
                 }
@@ -114,13 +118,13 @@ fun LogsTab(settingsStore: SettingsStore) {
             modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            LogFilterChip("INFO", savedInfo && !savedNull, true, modifier = Modifier.weight(1f)) {
+            LogFilterChip(stringResource(com.amurcanov.tgwsproxy.R.string.log_chip_info), savedInfo && !savedNull, true, modifier = Modifier.weight(1f)) {
                 scope.launch { settingsStore.saveLogFilters(false, !savedInfo, savedError, false) }
             }
-            LogFilterChip("ERROR", savedError && !savedNull, true, modifier = Modifier.weight(1f)) {
+            LogFilterChip(stringResource(com.amurcanov.tgwsproxy.R.string.log_chip_error), savedError && !savedNull, true, modifier = Modifier.weight(1f)) {
                 scope.launch { settingsStore.saveLogFilters(false, savedInfo, !savedError, false) }
             }
-            LogFilterChip("NULL", savedNull, true, modifier = Modifier.weight(1f)) {
+            LogFilterChip(stringResource(com.amurcanov.tgwsproxy.R.string.log_chip_off), savedNull, true, modifier = Modifier.weight(1f)) {
                 scope.launch { settingsStore.saveLogFilters(false, false, false, !savedNull) }
             }
         }
@@ -145,6 +149,21 @@ fun LogsTab(settingsStore: SettingsStore) {
                     LogLine(entry)
                 }
             }
+            if (filteredLogs.isEmpty()) {
+                Column(
+                    modifier = Modifier.align(Alignment.Center).padding(32.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(Icons.Default.Info, contentDescription = null, tint = AppColors.terminalText.copy(alpha = 0.45f), modifier = Modifier.size(28.dp))
+                    Text(
+                        stringResource(com.amurcanov.tgwsproxy.R.string.log_empty),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = AppColors.terminalText.copy(alpha = 0.6f),
+                        textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                    )
+                }
+            }
         }
     }
 }
@@ -161,7 +180,7 @@ private fun LogFilterChip(
         onClick = onClick,
         enabled = enabled,
         shape = RoundedCornerShape(24.dp),
-        modifier = modifier.height(52.dp),
+        modifier = modifier.height(40.dp),
         contentPadding = PaddingValues(0.dp),
         colors = ButtonDefaults.buttonColors(
             containerColor = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
@@ -172,7 +191,7 @@ private fun LogFilterChip(
     ) {
         Text(
             label,
-            style = MaterialTheme.typography.labelSmall,
+            style = MaterialTheme.typography.labelLarge,
             fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
         )
     }
@@ -240,5 +259,22 @@ private fun LogLine(entry: LogEntry) {
             lineHeight = 17.sp,
             modifier = Modifier.weight(1f)
         )
+    }
+}
+
+
+/** Собирает полный архив логов и открывает «Поделиться». */
+internal fun shareLogs(context: Context, scope: kotlinx.coroutines.CoroutineScope) {
+    Toast.makeText(context, com.amurcanov.tgwsproxy.R.string.logs_collecting, Toast.LENGTH_SHORT).show()
+    scope.launch {
+        val zip = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            runCatching { com.amurcanov.tgwsproxy.LogArchive.buildZip(context) }.getOrNull()
+        }
+        if (zip == null) {
+            Toast.makeText(context, com.amurcanov.tgwsproxy.R.string.logs_failed, Toast.LENGTH_SHORT).show()
+        } else {
+            runCatching { com.amurcanov.tgwsproxy.LogArchive.share(context, zip) }
+                .onFailure { Toast.makeText(context, com.amurcanov.tgwsproxy.R.string.logs_failed, Toast.LENGTH_SHORT).show() }
+        }
     }
 }

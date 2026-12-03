@@ -43,6 +43,7 @@ import com.amurcanov.tgwsproxy.SettingsStore
 import com.amurcanov.tgwsproxy.R
 import kotlinx.coroutines.launch
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ConnectionTab(settingsStore: SettingsStore) {
     val context = LocalContext.current
@@ -57,6 +58,7 @@ fun ConnectionTab(settingsStore: SettingsStore) {
     val savedCfEnabled by settingsStore.cfproxyEnabled.collectAsStateWithLifecycle(initialValue = true)
     val savedPoolSize by settingsStore.poolSize.collectAsStateWithLifecycle(initialValue = 4)
     val savedSecretKey by settingsStore.secretKey.collectAsStateWithLifecycle(initialValue = "LOADING")
+    val savedWorkers by settingsStore.cfWorkerDomains.collectAsStateWithLifecycle(initialValue = "")
 
     val scope = rememberCoroutineScope()
     val currentVersion = remember { "v${BuildConfig.VERSION_NAME.removePrefix("v")}" }
@@ -229,13 +231,43 @@ fun ConnectionTab(settingsStore: SettingsStore) {
                                 }
                         )
                     }
-                    Text(
-                        text = statusText,
-                        style = MaterialTheme.typography.bodyMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = statusColor,
-                        textAlign = TextAlign.Center
-                    )
+                    val dotColor = when {
+                        isVerifiedRunning -> androidx.compose.ui.graphics.Color(0xFF2EB872)
+                        isActiveVisual -> androidx.compose.ui.graphics.Color(0xFFF2B53A)
+                        else -> MaterialTheme.colorScheme.outline
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = dotColor.copy(alpha = 0.14f),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Box(
+                                Modifier
+                                    .size(8.dp)
+                                    .clip(androidx.compose.foundation.shape.CircleShape)
+                                    .background(dotColor)
+                            )
+                            Text(
+                                text = statusText,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = statusColor,
+                                textAlign = TextAlign.Center
+                            )
+                        }
+                    }
+                    if (!isActiveVisual) {
+                        Text(
+                            text = stringResource(R.string.conn_tap_hint),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center
+                        )
+                    }
 
                     Column(
                         modifier = Modifier.fillMaxWidth(),
@@ -255,8 +287,8 @@ fun ConnectionTab(settingsStore: SettingsStore) {
                                 .height(52.dp),
                             shape = RoundedCornerShape(24.dp),
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = MaterialTheme.colorScheme.primaryContainer,
-                                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                                containerColor = MaterialTheme.colorScheme.primary,
+                                contentColor = MaterialTheme.colorScheme.onPrimary,
                                 disabledContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f),
                                 disabledContentColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.25f)
                             )
@@ -268,24 +300,33 @@ fun ConnectionTab(settingsStore: SettingsStore) {
                             )
                         }
 
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            ModeChip(
-                                label = "Пакеты",
+                        Text(
+                            text = stringResource(R.string.conn_open_via),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(start = 8.dp)
+                        )
+                        SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                            SegmentedButton(
                                 selected = applyMode == "packages",
-                                modifier = Modifier.weight(1f).height(48.dp)
-                            ) { applyMode = "packages" }
-                            ModeChip(
-                                label = "Ссылка",
+                                onClick = { applyMode = "packages" },
+                                shape = SegmentedButtonDefaults.itemShape(0, 2),
+                                label = { Text(stringResource(R.string.apply_mode_choose), maxLines = 1) }
+                            )
+                            SegmentedButton(
                                 selected = applyMode == "link",
-                                modifier = Modifier.weight(1f).height(48.dp)
-                            ) { applyMode = "link" }
+                                onClick = { applyMode = "link" },
+                                shape = SegmentedButtonDefaults.itemShape(1, 2),
+                                label = { Text(stringResource(R.string.apply_mode_link), maxLines = 1) }
+                            )
                         }
 
                         ProxyStatusPanel(
-                            cfEnabled = savedCfEnabled,
+                            routeLabel = when {
+                                savedWorkers.split(',', ';', ' ').any { it.contains('.') } -> stringResource(R.string.route_worker)
+                                savedCfEnabled -> stringResource(R.string.route_cloudflare)
+                                else -> stringResource(R.string.direct_mode)
+                            },
                             poolSize = savedPoolSize,
                             port = savedPort,
                             version = currentVersion
@@ -334,7 +375,7 @@ fun ConnectionTab(settingsStore: SettingsStore) {
 
 @Composable
 private fun ProxyStatusPanel(
-    cfEnabled: Boolean,
+    routeLabel: String,
     poolSize: Int,
     port: String,
     version: String
@@ -353,30 +394,30 @@ private fun ProxyStatusPanel(
             verticalAlignment = Alignment.CenterVertically
         ) {
             ProxyStatusItem(
-                text = if (cfEnabled) "CF" else stringResource(R.string.direct_mode),
+                text = routeLabel,
                 modifier = Modifier
-                    .weight(0.9f)
+                    .weight(1.4f)
                     .padding(horizontal = 6.dp, vertical = 8.dp)
             )
             ProxyStatusDivider()
             ProxyStatusItem(
                 text = stringResource(R.string.pool_short, poolSize),
                 modifier = Modifier
-                    .weight(1.05f)
+                    .weight(1.0f)
                     .padding(horizontal = 6.dp, vertical = 8.dp)
             )
             ProxyStatusDivider()
             ProxyStatusItem(
                 text = stringResource(R.string.port_short, port),
                 modifier = Modifier
-                    .weight(1.35f)
+                    .weight(1.25f)
                     .padding(horizontal = 6.dp, vertical = 8.dp)
             )
             ProxyStatusDivider()
             ProxyStatusItem(
                 text = version,
                 modifier = Modifier
-                    .weight(1.1f)
+                    .weight(0.95f)
                     .padding(horizontal = 6.dp, vertical = 8.dp)
             )
         }

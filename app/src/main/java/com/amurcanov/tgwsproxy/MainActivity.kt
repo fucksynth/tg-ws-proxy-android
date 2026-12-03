@@ -98,6 +98,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        LogArchive.start(this)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             requestPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
@@ -196,6 +197,21 @@ fun MainContent(settingsStore: SettingsStore) {
     DisposableEffect(Unit) {
         LogManager.startListening()
         onDispose { LogManager.stopListening() }
+    }
+
+    // Версию уже нашла фоновая проверка (уведомление) — показываем окно сразу.
+    val knownLatest by settingsStore.updateLatestVersion.collectAsStateWithLifecycle(initialValue = "")
+    LaunchedEffect(knownLatest, updatePostponeVersion, updatePostponeUntil) {
+        val v = knownLatest
+        if (v.isBlank() || pendingRelease != null || !isNewerVersion(currentVersion, v)) return@LaunchedEffect
+        val postponed = updatePostponeVersion == v && System.currentTimeMillis() < updatePostponeUntil
+        if (!postponed) {
+            pendingRelease = AppReleaseInfo(
+                versionTag = v,
+                releaseUrl = "https://github.com/fucksynth/tg-ws-proxy-android/releases/tag/$v",
+                source = RemoteVersionSource.Release
+            )
+        }
     }
 
     LaunchedEffect(updateCheckIntervalHours, updateLastCheckAt) {
@@ -327,6 +343,7 @@ fun MainContent(settingsStore: SettingsStore) {
             release = release,
             onPostpone = {
                 pendingRelease = null
+                com.amurcanov.tgwsproxy.AppUpdater.reset()
                 Toast.makeText(context, context.getString(R.string.update_postponed_24h), Toast.LENGTH_SHORT).show()
                 scope.launch {
                     val now = System.currentTimeMillis()
@@ -342,16 +359,17 @@ fun MainContent(settingsStore: SettingsStore) {
                 }
             },
             onUpdate = {
-                pendingRelease = null
                 scope.launch {
                     settingsStore.saveUpdateDialogAction(
                         version = release.versionTag,
                         action = UPDATE_DIALOG_ACTION_UPDATE,
                         actedAt = System.currentTimeMillis()
                     )
-                    openUrlInBrowser(context, release.releaseUrl)
+                    com.amurcanov.tgwsproxy.AppUpdater.update(context, release)
                 }
-            }
+            },
+            onInstall = { com.amurcanov.tgwsproxy.AppUpdater.install(context) },
+            onOpenPage = { openUrlInBrowser(context, release.releaseUrl) }
         )
     }
 }

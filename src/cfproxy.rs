@@ -582,6 +582,14 @@ pub async fn cf_connect_domain(
 ) -> (Option<RawWebSocket>, String, Option<WsError>) {
     let path = if path.is_empty() { "/apiws" } else { path };
 
+    // Обход DPI: перебор способов и DoH внутри dpi::connect.
+    if crate::dpi::DPI_MODE.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+        return match crate::dpi::connect(domain, domain, path, timeout, true).await {
+            Ok(ws) => (Some(ws), String::new(), None),
+            Err(e) => (None, String::new(), Some(e)),
+        };
+    }
+
     let attempt_timeout = crate::ws::ws_connect_timeout(timeout);
     let mut phase_timeout = attempt_timeout;
     if phase_timeout > CFPROXY_DIAL_PHASE_TIMEOUT {

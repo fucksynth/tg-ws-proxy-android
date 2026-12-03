@@ -42,6 +42,7 @@ import androidx.compose.material.icons.automirrored.filled.HelpOutline
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.KeyboardArrowDown
@@ -99,9 +100,10 @@ import kotlin.math.min
 import kotlin.math.sin
 import kotlinx.coroutines.launch
 
-private const val AndroidForkRepoUrl = "https://github.com/amurcanov/tg-ws-proxy-android"
-private const val AndroidForkIssuesUrl = "https://github.com/amurcanov/tg-ws-proxy-android/issues"
-private const val DeveloperProfileUrl = "https://github.com/amurcanov"
+private const val AndroidForkRepoUrl = "https://github.com/fucksynth/tg-ws-proxy-android"
+private const val AndroidForkIssuesUrl = "https://github.com/fucksynth/tg-ws-proxy-android/issues"
+private const val DeveloperProfileUrl = "https://github.com/fucksynth"
+private const val OriginalAndroidUrl = "https://github.com/amurcanov/tg-ws-proxy-android"
 private const val OriginalProjectUrl = "https://github.com/Flowseal/tg-ws-proxy"
 private const val ProxyReferenceUrl = "https://github.com/Flowseal/tg-ws-proxy/issues/389"
 private const val AndroidAppDonateUrl = ""
@@ -240,17 +242,13 @@ fun InfoTab(settingsStore: SettingsStore) {
                 )
 
                 InfoActionTile(
-                    title = stringResource(R.string.build_report),
-                    subtitle = stringResource(R.string.report_subtitle),
+                    title = stringResource(R.string.logs_share),
+                    subtitle = stringResource(R.string.report_zip_subtitle),
                     modifier = Modifier.weight(1f),
-                    onClick = {
-                        val clipboard = context.getSystemService(ClipboardManager::class.java)
-                        clipboard?.setPrimaryClip(ClipData.newPlainText("TgWsProxy Report", reportText))
-                        Toast.makeText(context, context.getString(R.string.report_copied), Toast.LENGTH_SHORT).show()
-                    },
+                    onClick = { shareLogs(context, scope) },
                     icon = {
                         Icon(
-                            imageVector = Icons.Default.ContentCopy,
+                            imageVector = Icons.Default.Share,
                             contentDescription = null,
                             modifier = Modifier.size(20.dp),
                             tint = MaterialTheme.colorScheme.onPrimaryContainer
@@ -324,7 +322,7 @@ fun InfoTab(settingsStore: SettingsStore) {
 
         ExpandableSectionCard(
             title = stringResource(R.string.about_project),
-            itemCount = stringResource(R.string.links_count, 4),
+            itemCount = stringResource(R.string.links_count, 5),
             expanded = projectExpanded,
             onToggle = { projectExpanded = !projectExpanded },
             icon = {
@@ -357,6 +355,20 @@ fun InfoTab(settingsStore: SettingsStore) {
                 icon = {
                     Icon(
                         painter = painterResource(id = R.drawable.ic_github),
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            )
+
+            ProjectLinkRow(
+                title = stringResource(R.string.original_android_port),
+                subtitle = stringResource(R.string.original_android_port_subtitle),
+                onClick = { openUrlInBrowser(context, OriginalAndroidUrl) },
+                icon = {
+                    Icon(
+                        imageVector = Icons.Default.Code,
                         contentDescription = null,
                         tint = MaterialTheme.colorScheme.primary,
                         modifier = Modifier.size(18.dp)
@@ -408,6 +420,7 @@ fun InfoTab(settingsStore: SettingsStore) {
             release = release,
             onPostpone = {
                 pendingManualRelease = null
+                com.amurcanov.tgwsproxy.AppUpdater.reset()
                 Toast.makeText(context, context.getString(R.string.update_postponed_24h), Toast.LENGTH_SHORT).show()
                 scope.launch {
                     val now = System.currentTimeMillis()
@@ -423,16 +436,17 @@ fun InfoTab(settingsStore: SettingsStore) {
                 }
             },
             onUpdate = {
-                pendingManualRelease = null
                 scope.launch {
                     settingsStore.saveUpdateDialogAction(
                         version = release.versionTag,
                         action = UPDATE_DIALOG_ACTION_UPDATE,
                         actedAt = System.currentTimeMillis()
                     )
-                    openUrlInBrowser(context, release.releaseUrl)
+                    com.amurcanov.tgwsproxy.AppUpdater.update(context, release)
                 }
-            }
+            },
+            onInstall = { com.amurcanov.tgwsproxy.AppUpdater.install(context) },
+            onOpenPage = { openUrlInBrowser(context, release.releaseUrl) }
         )
     }
 
@@ -588,13 +602,13 @@ private fun InfoHeroCard(onSupportClick: () -> Unit) {
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     HeroMetaPill(
-                        text = "Amurcanov Fork",
+                        text = "v" + com.amurcanov.tgwsproxy.BuildConfig.VERSION_NAME,
                         containerColor = glassColor,
                         borderColor = glassBorder,
                         modifier = Modifier.weight(1f)
                     )
                     HeroMetaPill(
-                        text = "Flowseal Base",
+                        text = "fucksynth",
                         containerColor = colors.primary.copy(alpha = if (isDark) 0.18f else 0.10f),
                         borderColor = colors.primary.copy(alpha = if (isDark) 0.22f else 0.14f),
                         modifier = Modifier.weight(1f)

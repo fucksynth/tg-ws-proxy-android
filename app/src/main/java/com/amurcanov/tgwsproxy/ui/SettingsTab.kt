@@ -2,25 +2,16 @@ package com.amurcanov.tgwsproxy.ui
 
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.content.ActivityNotFoundException
 import android.net.Uri
-import android.os.PowerManager
 import android.widget.Toast
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Cloud
-import androidx.compose.material.icons.filled.PowerSettingsNew
-import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.VpnKey
-import androidx.compose.material.icons.filled.Public
-import androidx.compose.material.icons.filled.Layers
+import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -28,18 +19,22 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.amurcanov.tgwsproxy.NativeProxy
 import com.amurcanov.tgwsproxy.ProxyService
+import com.amurcanov.tgwsproxy.R
 import com.amurcanov.tgwsproxy.SettingsStore
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private fun generateRandomSecret(): String {
     val bytes = ByteArray(16)
@@ -55,7 +50,7 @@ fun openTelegram(context: Context, url: String) {
     } catch (_: ActivityNotFoundException) {
         Toast.makeText(
             context,
-            com.amurcanov.tgwsproxy.R.string.telegram_not_found,
+            R.string.telegram_not_found,
             Toast.LENGTH_SHORT
         ).show()
     }
@@ -66,6 +61,9 @@ fun openTelegram(context: Context, url: String) {
 fun SettingsTab(settingsStore: SettingsStore) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val updateInterval by settingsStore.updateCheckIntervalHours.collectAsStateWithLifecycle(
+        initialValue = com.amurcanov.tgwsproxy.DEFAULT_UPDATE_CHECK_INTERVAL_HOURS
+    )
     val isRunning by ProxyService.isRunning.collectAsStateWithLifecycle()
 
     val isReady by settingsStore.isReady.collectAsStateWithLifecycle(initialValue = false)
@@ -92,6 +90,10 @@ fun SettingsTab(settingsStore: SettingsStore) {
     val savedCustomDomain by settingsStore.customCfDomain.collectAsStateWithLifecycle(initialValue = "")
     val autoStartOnBoot by settingsStore.autoStartOnBoot.collectAsStateWithLifecycle(initialValue = false)
     val savedSecretKey by settingsStore.secretKey.collectAsStateWithLifecycle(initialValue = "LOADING")
+    val savedWorkers by settingsStore.cfWorkerDomains.collectAsStateWithLifecycle(initialValue = "")
+    val savedDpiMode by settingsStore.dpiMode.collectAsStateWithLifecycle(initialValue = "auto")
+    val savedDpiFixed by settingsStore.dpiFixed.collectAsStateWithLifecycle(initialValue = "http")
+    val savedCleanIps by settingsStore.dpiCleanIps.collectAsStateWithLifecycle(initialValue = "")
 
     if (!isReady) {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -126,6 +128,10 @@ fun SettingsTab(settingsStore: SettingsStore) {
     var customCfDomainEnabled by rememberSaveable(savedCustomDomainEnabled) { mutableStateOf(savedCustomDomainEnabled) }
     var customCfDomain by rememberSaveable(savedCustomDomain) { mutableStateOf(savedCustomDomain) }
     var secretKeyText by remember(savedSecretKey) { mutableStateOf(if (savedSecretKey == "LOADING") "" else savedSecretKey) }
+    var workers by rememberSaveable(savedWorkers) { mutableStateOf(savedWorkers) }
+    var dpiMode by rememberSaveable(savedDpiMode) { mutableStateOf(savedDpiMode) }
+    var dpiFixed by rememberSaveable(savedDpiFixed) { mutableStateOf(savedDpiFixed) }
+    var cleanIps by rememberSaveable(savedCleanIps) { mutableStateOf(savedCleanIps) }
 
     LaunchedEffect(savedSecretKey) {
         if (savedSecretKey == "") {
@@ -149,11 +155,74 @@ fun SettingsTab(settingsStore: SettingsStore) {
                 experimentalMode, bindIpText, portText, selectedPoolSize,
                 cfEnabled, customCfDomainEnabled, customCfDomain, secretKeyText
             )
+            settingsStore.saveCloudflare(workers, customCfDomainEnabled, customCfDomain, dpiMode, dpiFixed, cleanIps)
         }
     }
 
+    // Какая шторка открыта.
+    var sheet by rememberSaveable { mutableStateOf("") }
     var showIpSetupDialog by rememberSaveable { mutableStateOf(false) }
-    val scrollState = rememberScrollState()
+    val strategies = remember { loadStrategies() }
+
+    var probing by remember { mutableStateOf(false) }
+    var probeTarget by remember { mutableStateOf("") }
+    var probeResults by remember { mutableStateOf<List<ProbeResult>?>(null) }
+    var probeWorker by remember { mutableStateOf(false) }
+
+    fun runWorkerCheck() {
+        val worker = firstDomain(workers)
+        if (worker.isEmpty()) {
+            Toast.makeText(context, R.string.set_wcheck_need, Toast.LENGTH_SHORT).show()
+            return
+        }
+        probing = true
+        probeWorker = true
+        probeTarget = worker
+        probeResults = null
+        scope.launch {
+            val json = withContext(Dispatchers.IO) {
+                try {
+                    NativeProxy.setCfProxyCacheDir(context.cacheDir.absolutePath)
+                    NativeProxy.setDpiConfig(dpiMode, dpiFixed, cleanIps)
+                    NativeProxy.checkWorker(worker)
+                } catch (t: Throwable) {
+                    null
+                }
+            }
+            probeResults = parseProbe(json)
+            probing = false
+        }
+    }
+
+    fun runProbe() {
+        val worker = firstDomain(workers)
+        val cfDomain = if (customCfDomainEnabled) firstDomain(customCfDomain) else ""
+        val (target, isWorker) = when {
+            worker.isNotEmpty() -> worker to true
+            cfDomain.isNotEmpty() -> cfDomain to false
+            else -> {
+                Toast.makeText(context, R.string.set_probe_need, Toast.LENGTH_SHORT).show()
+                return
+            }
+        }
+        probing = true
+        probeWorker = false
+        probeTarget = target
+        probeResults = null
+        scope.launch {
+            val json = withContext(Dispatchers.IO) {
+                try {
+                    NativeProxy.setCfProxyCacheDir(context.cacheDir.absolutePath)
+                    NativeProxy.setDpiConfig(dpiMode, dpiFixed, cleanIps)
+                    NativeProxy.dpiProbe(target, isWorker)
+                } catch (t: Throwable) {
+                    null
+                }
+            }
+            probeResults = parseProbe(json)
+            probing = false
+        }
+    }
 
     if (showIpSetupDialog) {
         IpSetupDialog(
@@ -175,302 +244,433 @@ fun SettingsTab(settingsStore: SettingsStore) {
         )
     }
 
+    if (probing || probeResults != null) {
+        ProbeDialog(
+            target = probeTarget,
+            probing = probing,
+            results = probeResults.orEmpty(),
+            onUse = { id -> dpiMode = "fixed"; dpiFixed = id; scheduleSave(); probeResults = null },
+            onDismiss = { if (!probing) probeResults = null },
+            workerCheck = probeWorker,
+            selectable = strategies.map { it.id }.toSet()
+        )
+    }
+
+    val closeSheet = { sheet = "" }
+    when (sheet) {
+        "worker" -> {
+            var draft by remember { mutableStateOf(workers) }
+            SettingsSheet(
+                title = stringResource(R.string.set_worker_title),
+                description = stringResource(R.string.set_worker_desc),
+                onDismiss = closeSheet,
+                confirmText = stringResource(R.string.set_save),
+                dismissText = stringResource(R.string.set_cancel),
+                onConfirm = { workers = draft.replace("\n", ",").trim(); scheduleSave(); closeSheet() }
+            ) {
+                SetupStep(1, stringResource(R.string.set_worker_step1))
+                SetupStep(2, stringResource(R.string.set_worker_step2))
+                SetupStep(3, stringResource(R.string.set_worker_step3))
+                SetupStep(4, stringResource(R.string.set_worker_step4))
+                OutlinedButton(
+                    onClick = { copyWorkerCode(context) },
+                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                    shape = RoundedCornerShape(24.dp)
+                ) {
+                    Icon(Icons.Default.ContentCopy, null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(stringResource(R.string.set_worker_copy))
+                }
+                OutlinedTextField(
+                    value = draft,
+                    onValueChange = { draft = it },
+                    label = { Text(stringResource(R.string.set_worker_field)) },
+                    supportingText = { Text(stringResource(R.string.set_worker_field_hint)) },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                    maxLines = 3,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(16.dp)
+                )
+                Text(stringResource(R.string.set_worker_blocked), style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+        "cfdomain" -> {
+            var useDraft by remember { mutableStateOf(customCfDomainEnabled) }
+            var draft by remember { mutableStateOf(customCfDomain) }
+            SettingsSheet(
+                title = stringResource(R.string.set_cfdomain_title),
+                description = stringResource(R.string.set_cfdomain_desc),
+                onDismiss = closeSheet,
+                confirmText = stringResource(R.string.set_save),
+                dismissText = stringResource(R.string.set_cancel),
+                onConfirm = {
+                    customCfDomainEnabled = useDraft && draft.isNotBlank()
+                    customCfDomain = draft.trim()
+                    scheduleSave(); closeSheet()
+                }
+            ) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(stringResource(R.string.set_cfdomain_use), Modifier.weight(1f),
+                        style = MaterialTheme.typography.bodyLarge)
+                    Switch(checked = useDraft, onCheckedChange = { useDraft = it })
+                }
+                OutlinedTextField(
+                    value = draft,
+                    onValueChange = { draft = it.trim() },
+                    enabled = useDraft,
+                    label = { Text(stringResource(R.string.set_cfdomain_field)) },
+                    placeholder = { Text("example.com") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(16.dp)
+                )
+            }
+        }
+        "ips" -> {
+            var draft by remember { mutableStateOf(cleanIps) }
+            SettingsSheet(
+                title = stringResource(R.string.set_ips_title),
+                description = stringResource(R.string.set_ips_desc),
+                onDismiss = closeSheet,
+                confirmText = stringResource(R.string.set_save),
+                dismissText = stringResource(R.string.set_cancel),
+                onConfirm = { cleanIps = draft.trim(); scheduleSave(); closeSheet() }
+            ) {
+                OutlinedTextField(
+                    value = draft,
+                    onValueChange = { draft = it.filter { c -> c.isDigit() || c == '.' || c == ',' || c == ' ' } },
+                    label = { Text(stringResource(R.string.set_ips_field)) },
+                    placeholder = { Text("104.16.1.1, 188.114.97.7") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(16.dp)
+                )
+            }
+        }
+        "method" -> {
+            SettingsSheet(
+                title = stringResource(R.string.set_method_pick),
+                description = null,
+                onDismiss = closeSheet
+            ) {
+                strategies.forEach { st ->
+                    Surface(
+                        onClick = { dpiFixed = st.id; scheduleSave(); closeSheet() },
+                        shape = RoundedCornerShape(16.dp),
+                        color = if (st.id == dpiFixed) MaterialTheme.colorScheme.secondaryContainer
+                        else androidx.compose.ui.graphics.Color.Transparent,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            RadioButton(selected = st.id == dpiFixed, onClick = null)
+                            Spacer(Modifier.width(12.dp))
+                            Text(strategyTitle(st.id, st.title), style = MaterialTheme.typography.bodyLarge)
+                        }
+                    }
+                }
+            }
+        }
+        "address" -> {
+            var ipDraft by remember { mutableStateOf(bindIpText) }
+            var portDraft by remember { mutableStateOf(portText) }
+            SettingsSheet(
+                title = stringResource(R.string.set_addr_title),
+                description = stringResource(R.string.set_addr_desc),
+                onDismiss = closeSheet,
+                confirmText = stringResource(R.string.set_save),
+                dismissText = stringResource(R.string.set_cancel),
+                onConfirm = { bindIpText = ipDraft; portText = portDraft; scheduleSave(); closeSheet() }
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    OutlinedTextField(
+                        value = ipDraft,
+                        onValueChange = { ipDraft = it.filter { c -> c.isDigit() || c == '.' } },
+                        label = { Text(stringResource(R.string.set_addr_ip)) },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.weight(1.6f),
+                        shape = RoundedCornerShape(16.dp)
+                    )
+                    OutlinedTextField(
+                        value = portDraft,
+                        onValueChange = { v -> v.filter { it.isDigit() }.take(5).let { portDraft = it } },
+                        label = { Text(stringResource(R.string.port)) },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(16.dp)
+                    )
+                }
+            }
+        }
+        "secret" -> {
+            SettingsSheet(
+                title = stringResource(R.string.set_secret_title),
+                description = stringResource(R.string.set_secret_desc),
+                onDismiss = closeSheet
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        secretKeyText,
+                        style = MaterialTheme.typography.bodyLarge.copy(fontFamily = FontFamily.Monospace),
+                        modifier = Modifier.padding(16.dp)
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                            cm.setPrimaryClip(android.content.ClipData.newPlainText("secret", secretKeyText))
+                            Toast.makeText(context, R.string.copied, Toast.LENGTH_SHORT).show()
+                        },
+                        modifier = Modifier.weight(1f).height(48.dp),
+                        shape = RoundedCornerShape(24.dp)
+                    ) { Text(stringResource(R.string.copy)) }
+                    Button(
+                        onClick = {
+                            val newKey = generateRandomSecret()
+                            secretKeyText = newKey
+                            scope.launch { settingsStore.saveSecretKey(newKey) }
+                            scheduleSave()
+                        },
+                        modifier = Modifier.weight(1f).height(48.dp),
+                        shape = RoundedCornerShape(24.dp)
+                    ) { Text(stringResource(R.string.set_secret_new)) }
+                }
+            }
+        }
+    }
+
+    val workerList = remember(workers) { domainList(workers) }
+    val workerSubtitle = when (workerList.size) {
+        0 -> stringResource(R.string.set_not_set)
+        1 -> workerList[0]
+        else -> stringResource(R.string.set_worker_more, workerList[0], workerList.size - 1)
+    }
+    val dcSubtitle = if (cfEnabled) {
+        stringResource(if (workerList.isNotEmpty()) R.string.set_dc_auto_worker else R.string.set_dc_auto)
+    } else {
+        val list = listOf("DC1" to dc1Text, "DC2" to dc2Text, "DC3" to dc3Text, "DC4" to dc4Text)
+            .filter { it.second.isNotBlank() }.joinToString(", ") { it.first }
+        if (list.isEmpty()) stringResource(R.string.set_dc_default) else stringResource(R.string.set_dc_manual, list)
+    }
+    val locked = isRunning
+
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .verticalScroll(scrollState)
-            .padding(start = 16.dp, end = 16.dp, top = 0.dp, bottom = 12.dp)
+            .verticalScroll(rememberScrollState())
+            .padding(start = 16.dp, end = 16.dp, top = 0.dp, bottom = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(20.dp)
     ) {
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(48.dp),
+            modifier = Modifier.fillMaxWidth().height(48.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = stringResource(com.amurcanov.tgwsproxy.R.string.settings),
+                text = stringResource(R.string.settings),
                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                 color = MaterialTheme.colorScheme.onSurface
             )
         }
 
-        Spacer(modifier = Modifier.height(8.dp))
-        
-        AppSectionCard {
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Icon(Icons.Default.Public, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
-                    Text(
-                        stringResource(com.amurcanov.tgwsproxy.R.string.connection),
-                        style = MaterialTheme.typography.titleSmall,
-                        color = MaterialTheme.colorScheme.primary,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
-                Text(
-                    "IP и Порт",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.padding(start = 8.dp, bottom = 4.dp)
-                )
-                Surface(
-                    modifier = Modifier.fillMaxWidth().height(48.dp),
-                    shape = RoundedCornerShape(24.dp),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)),
-                    color = androidx.compose.ui.graphics.Color.Transparent
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxSize(),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        androidx.compose.foundation.text.BasicTextField(
-                            value = bindIpText,
-                            onValueChange = { newValue ->
-                                bindIpText = newValue.filter { it.isDigit() || it == '.' }
-                                scheduleSave()
-                            },
-                            modifier = Modifier.weight(1f).padding(horizontal = 16.dp),
-                            textStyle = MaterialTheme.typography.bodyMedium.copy(
-                                fontWeight = FontWeight.Medium,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                textAlign = androidx.compose.ui.text.style.TextAlign.Center
-                            ),
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri)
-                        )
-                        
-                        VerticalDivider(
-                            modifier = Modifier.fillMaxHeight().padding(vertical = 8.dp),
-                            color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)
-                        )
-                        
-                        androidx.compose.foundation.text.BasicTextField(
-                            value = portText,
-                            onValueChange = { 
-                                val filtered = it.filter { char -> char.isDigit() }
-                                if (filtered.length <= 5) { 
-                                    portText = filtered
-                                    scheduleSave() 
-                                } 
-                            },
-                            modifier = Modifier.width(64.dp).padding(horizontal = 8.dp),
-                            textStyle = MaterialTheme.typography.bodyMedium.copy(
-                                fontWeight = FontWeight.Medium,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                textAlign = androidx.compose.ui.text.style.TextAlign.Center
-                            ),
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
-                        )
-                    }
-                }
-                OutlinedButton(
-                    onClick = { showIpSetupDialog = true },
-                    enabled = !cfEnabled && !isRunning,
-                    modifier = Modifier.fillMaxWidth().height(48.dp),
-                    shape = RoundedCornerShape(24.dp),
-                    colors = ButtonDefaults.outlinedButtonColors(
-                        containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-                        disabledContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f),
-                        contentColor = MaterialTheme.colorScheme.primary,
-                        disabledContentColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.4f)
-                    ),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = if (cfEnabled || isRunning) 0.2f else 0.5f))
-                ) {
-                    Icon(Icons.Default.Settings, null, Modifier.size(20.dp))
-                    if (cfEnabled) {
-                        Spacer(Modifier.width(8.dp))
-                        Text(stringResource(com.amurcanov.tgwsproxy.R.string.auto_cf_enabled), fontWeight = FontWeight.SemiBold)
-                    } else {
-                        Spacer(Modifier.width(8.dp))
-                        Text(stringResource(com.amurcanov.tgwsproxy.R.string.configure_dc_addresses), fontWeight = FontWeight.SemiBold)
-                    }
-                }
-            }
-
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
-
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Icon(Icons.Default.Layers, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
-                    Text(
-                        stringResource(com.amurcanov.tgwsproxy.R.string.ws_pool),
-                        style = MaterialTheme.typography.titleSmall,
-                        color = MaterialTheme.colorScheme.primary,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    val poolOptions = listOf(2, 4, 6)
-                    poolOptions.forEach { size ->
-                        PoolChip(
-                            label = "$size",
-                            selected = selectedPoolSize == size,
-                            enabled = !isRunning,
-                            modifier = Modifier.weight(1f).height(48.dp)
-                        ) {
-                            selectedPoolSize = size
-                            scheduleSave()
-                        }
-                    }
-                }
-            }
-
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
-
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Icon(
-                        Icons.Default.VpnKey, null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Text(
-                        stringResource(com.amurcanov.tgwsproxy.R.string.secret_key),
-                        style = MaterialTheme.typography.titleSmall,
-                        color = MaterialTheme.colorScheme.primary,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
-                OutlinedTextField(
-                    value = secretKeyText,
-                    onValueChange = {},
-                    readOnly = true,
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth().height(56.dp),
-                    shape = RoundedCornerShape(24.dp),
-                    textStyle = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
-                    trailingIcon = {
-                        IconButton(
-                            onClick = {
-                                val newKey = generateRandomSecret()
-                                secretKeyText = newKey
-                                scope.launch { settingsStore.saveSecretKey(newKey) }
-                                scheduleSave()
-                            },
-                            enabled = !isRunning
-                        ) {
-                            Icon(Icons.Default.Refresh, null, tint = MaterialTheme.colorScheme.primary)
-                        }
-                    },
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = MaterialTheme.colorScheme.primary,
-                        unfocusedBorderColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)
-                    )
-                )
-            }
-
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Icon(
-                        Icons.Default.Cloud, null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Text(
-                        "CloudFlare CDN",
-                        style = MaterialTheme.typography.titleSmall,
-                        color = MaterialTheme.colorScheme.primary,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
-                Switch(
-                    checked = cfEnabled,
-                    onCheckedChange = {
-                        cfEnabled = it
-                        isDcAuto = it
-                        scheduleSave()
-                    },
-                    enabled = !isRunning
-                )
-            }
-
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(
-                    modifier = Modifier.weight(1f),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Icon(
-                        Icons.Default.PowerSettingsNew, null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Text(
-                        stringResource(com.amurcanov.tgwsproxy.R.string.autostart),
-                        style = MaterialTheme.typography.titleSmall,
-                        color = MaterialTheme.colorScheme.primary,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
-                Switch(
-                    checked = autoStartOnBoot,
-                    onCheckedChange = { enabled ->
-                        scope.launch { settingsStore.saveAutoStartOnBoot(enabled) }
-                    }
-                )
-            }
+        if (isRunning) {
+            RunningBanner(stringResource(R.string.set_running_banner))
         }
 
-        Spacer(Modifier.height(12.dp))
+        SettingsGroup(stringResource(R.string.set_group_route)) {
+            SettingsSwitchRow(
+                icon = Icons.Default.Cloud,
+                title = stringResource(R.string.set_cf_title),
+                subtitle = stringResource(if (cfEnabled) R.string.set_cf_on else R.string.set_cf_off),
+                checked = cfEnabled,
+                enabled = !locked,
+                onChange = { cfEnabled = it; isDcAuto = it; scheduleSave() }
+            )
+            SettingsDivider()
+            SettingsRow(
+                icon = Icons.Default.Bolt,
+                title = stringResource(R.string.set_worker_title),
+                subtitle = workerSubtitle,
+                locked = locked,
+                accent = workerList.isNotEmpty(),
+                onClick = { sheet = "worker" }
+            )
+            SettingsDivider()
+            SettingsRow(
+                icon = Icons.Default.Language,
+                title = stringResource(R.string.set_cfdomain_title),
+                subtitle = if (customCfDomainEnabled && customCfDomain.isNotBlank()) customCfDomain
+                else stringResource(R.string.set_off),
+                enabled = cfEnabled,
+                locked = locked,
+                onClick = { sheet = "cfdomain" }
+            )
+            SettingsDivider()
+            SettingsRow(
+                icon = Icons.Default.Dns,
+                title = stringResource(R.string.set_dc_title),
+                subtitle = dcSubtitle,
+                enabled = !cfEnabled,
+                locked = locked,
+                onClick = { showIpSetupDialog = true }
+            )
+        }
+
+        SettingsGroup(stringResource(R.string.set_group_bypass)) {
+            SettingsRow(
+                icon = Icons.Default.Shield,
+                title = stringResource(R.string.set_method_title),
+                subtitle = stringResource(
+                    when (dpiMode) {
+                        "off" -> R.string.set_mode_off_desc
+                        "fixed" -> R.string.set_mode_manual_desc
+                        else -> R.string.set_mode_auto_desc
+                    }
+                )
+            )
+            SettingsSegmented(
+                options = listOf(
+                    "auto" to stringResource(R.string.set_mode_auto),
+                    "fixed" to stringResource(R.string.set_mode_manual),
+                    "off" to stringResource(R.string.set_mode_off)
+                ),
+                selected = dpiMode,
+                enabled = !locked,
+                onSelect = { dpiMode = it; scheduleSave() }
+            )
+            if (dpiMode == "fixed") {
+                SettingsDivider()
+                SettingsRow(
+                    icon = Icons.Default.Tune,
+                    title = stringResource(R.string.set_method_pick),
+                    subtitle = strategyTitle(dpiFixed, strategies.firstOrNull { it.id == dpiFixed }?.title ?: dpiFixed),
+                    locked = locked,
+                    onClick = { sheet = "method" }
+                )
+            }
+            if (dpiMode != "off") {
+                SettingsDivider()
+                SettingsRow(
+                    icon = Icons.Default.Router,
+                    title = stringResource(R.string.set_ips_title),
+                    subtitle = cleanIps.ifBlank { stringResource(R.string.set_ips_auto) },
+                    locked = locked,
+                    onClick = { sheet = "ips" }
+                )
+            }
+            SettingsDivider()
+            SettingsRow(
+                icon = Icons.Default.CloudDone,
+                title = stringResource(R.string.set_wcheck_row),
+                subtitle = stringResource(R.string.set_wcheck_sub),
+                onClick = { runWorkerCheck() }
+            )
+            SettingsDivider()
+            SettingsRow(
+                icon = Icons.Default.NetworkCheck,
+                title = stringResource(R.string.set_test_title),
+                subtitle = stringResource(R.string.set_test_sub),
+                onClick = { runProbe() }
+            )
+            SettingsDivider()
+            SettingsRow(
+                icon = Icons.Default.RestartAlt,
+                title = stringResource(R.string.set_reset_title),
+                subtitle = stringResource(R.string.set_reset_sub),
+                onClick = {
+                    scope.launch(Dispatchers.IO) {
+                        runCatching {
+                            NativeProxy.setCfProxyCacheDir(context.cacheDir.absolutePath)
+                            NativeProxy.dpiReset()
+                        }
+                    }
+                    Toast.makeText(context, R.string.set_reset_done, Toast.LENGTH_SHORT).show()
+                }
+            )
+        }
+
+        SettingsGroup(stringResource(R.string.set_group_proxy)) {
+            SettingsRow(
+                icon = Icons.Default.SettingsEthernet,
+                title = stringResource(R.string.set_addr_title),
+                subtitle = "$bindIpText:$portText",
+                locked = locked,
+                onClick = { sheet = "address" }
+            )
+            SettingsDivider()
+            SettingsRow(
+                icon = Icons.Default.VpnKey,
+                title = stringResource(R.string.set_secret_title),
+                subtitle = maskSecret(secretKeyText),
+                locked = locked,
+                onClick = { sheet = "secret" }
+            )
+            SettingsDivider()
+            SettingsRow(
+                icon = Icons.Default.Layers,
+                title = stringResource(R.string.set_pool_title),
+                subtitle = stringResource(R.string.set_pool_sub)
+            )
+            SettingsSegmented(
+                options = listOf(2 to "2", 4 to "4", 6 to "6"),
+                selected = selectedPoolSize,
+                enabled = !locked,
+                onSelect = { selectedPoolSize = it; scheduleSave() }
+            )
+        }
+
+        SettingsGroup(stringResource(R.string.set_group_app)) {
+            SettingsRow(
+                icon = Icons.Default.Share,
+                title = stringResource(R.string.logs_share),
+                subtitle = stringResource(R.string.logs_share_sub),
+                onClick = { shareLogs(context, scope) }
+            )
+            SettingsDivider()
+            SettingsSwitchRow(
+                icon = Icons.Default.PowerSettingsNew,
+                title = stringResource(R.string.set_autostart_title),
+                subtitle = stringResource(R.string.set_autostart_sub),
+                checked = autoStartOnBoot,
+                onChange = { enabled -> scope.launch { settingsStore.saveAutoStartOnBoot(enabled) } }
+            )
+            SettingsDivider()
+            SettingsSwitchRow(
+                icon = Icons.Default.SystemUpdate,
+                title = stringResource(R.string.set_autoupdate_title),
+                subtitle = stringResource(R.string.set_autoupdate_sub),
+                checked = updateInterval != com.amurcanov.tgwsproxy.UPDATE_CHECK_NEVER,
+                onChange = { on ->
+                    scope.launch {
+                        settingsStore.saveUpdateCheckIntervalHours(
+                            if (on) com.amurcanov.tgwsproxy.DEFAULT_UPDATE_CHECK_INTERVAL_HOURS
+                            else com.amurcanov.tgwsproxy.UPDATE_CHECK_NEVER
+                        )
+                    }
+                }
+            )
+        }
+
+        Spacer(Modifier.height(4.dp))
     }
 }
 
-@Composable
-private fun PoolChip(
-    label: String,
-    selected: Boolean,
-    enabled: Boolean = true,
-    modifier: Modifier = Modifier,
-    onClick: () -> Unit
-) {
-    Button(
-        onClick = onClick,
-        enabled = enabled,
-        shape = RoundedCornerShape(24.dp),
-        modifier = modifier.height(48.dp),
-        colors = ButtonDefaults.buttonColors(
-            containerColor = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
-            contentColor = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface
-        )
-    ) {
-        Text(
-            label,
-            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
-        )
-    }
-}
+private fun domainList(raw: String): List<String> =
+    raw.split(',', ';', ' ', '\n')
+        .map { it.trim().removePrefix("https://").removePrefix("http://").trimEnd('/') }
+        .filter { it.contains('.') }
+        .distinct()
 
+private fun maskSecret(s: String): String =
+    if (s.length < 12) s else s.take(6) + "…" + s.takeLast(4)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -515,7 +715,7 @@ private fun IpSetupDialog(
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Text(
-                    stringResource(com.amurcanov.tgwsproxy.R.string.dc_addresses),
+                    stringResource(R.string.dc_addresses),
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold
                 )
@@ -561,7 +761,7 @@ private fun IpSetupDialog(
 
                         HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
 
-                        Text(stringResource(com.amurcanov.tgwsproxy.R.string.media_dcs), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                        Text(stringResource(R.string.media_dcs), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
 
                         dcInput("DC1m", dc1mText, onDc1mChange)
                         dcInput("DC2m", dc2mText, onDc2mChange)
@@ -581,7 +781,7 @@ private fun IpSetupDialog(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        stringResource(com.amurcanov.tgwsproxy.R.string.experimental_mode),
+                        stringResource(R.string.experimental_mode),
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.SemiBold
                     )
@@ -596,7 +796,7 @@ private fun IpSetupDialog(
                     modifier = Modifier.fillMaxWidth().height(48.dp),
                     shape = RoundedCornerShape(24.dp)
                 ) {
-                    Text(stringResource(com.amurcanov.tgwsproxy.R.string.done), fontWeight = FontWeight.SemiBold)
+                    Text(stringResource(R.string.done), fontWeight = FontWeight.SemiBold)
                 }
             }
         }

@@ -15,11 +15,14 @@ import androidx.compose.material.icons.filled.Update
 import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
@@ -28,29 +31,31 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.amurcanov.tgwsproxy.AppReleaseInfo
-import com.amurcanov.tgwsproxy.RemoteVersionSource
+import com.amurcanov.tgwsproxy.AppUpdater
+import com.amurcanov.tgwsproxy.R
 
+/**
+ * Окно обновления: «Обновить» качает APK прямо в приложение (с прогрессом)
+ * и открывает системный установщик.
+ */
 @Composable
 fun AppUpdateDialog(
     release: AppReleaseInfo,
     onPostpone: () -> Unit,
-    onUpdate: () -> Unit
+    onUpdate: () -> Unit,
+    onInstall: () -> Unit,
+    onOpenPage: () -> Unit,
 ) {
-    val isTagOnly = release.source == RemoteVersionSource.Tag
-    val title = if (isTagOnly) stringResource(com.amurcanov.tgwsproxy.R.string.update_new_tag_title) else stringResource(com.amurcanov.tgwsproxy.R.string.update_available_title)
-    val description = if (isTagOnly) {
-        stringResource(com.amurcanov.tgwsproxy.R.string.update_new_tag_description, release.versionTag)
-    } else {
-        stringResource(com.amurcanov.tgwsproxy.R.string.update_available_description, release.versionTag)
-    }
-    val actionLabel = stringResource(com.amurcanov.tgwsproxy.R.string.update_action)
+    val state by AppUpdater.state.collectAsStateWithLifecycle()
+    val busy = state is AppUpdater.State.Downloading
 
     Dialog(
         onDismissRequest = {},
         properties = DialogProperties(
             usePlatformDefaultWidth = false,
-            dismissOnBackPress = false,
+            dismissOnBackPress = !busy,
             dismissOnClickOutside = false
         )
     ) {
@@ -71,12 +76,12 @@ fun AppUpdateDialog(
                         imageVector = Icons.Default.Update,
                         contentDescription = null,
                         tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(20.dp)
+                        modifier = Modifier.size(22.dp)
                     )
                     Spacer(Modifier.width(10.dp))
                     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(
-                            text = title,
+                            text = stringResource(R.string.update_available_title),
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.primary
@@ -90,12 +95,36 @@ fun AppUpdateDialog(
                     }
                 }
 
+                val text = when (val s = state) {
+                    is AppUpdater.State.Downloading -> stringResource(R.string.update_downloading)
+                    AppUpdater.State.NeedPermission -> stringResource(R.string.update_need_permission)
+                    AppUpdater.State.Installing -> stringResource(R.string.update_installing)
+                    is AppUpdater.State.Failed -> stringResource(R.string.update_failed, s.message)
+                    AppUpdater.State.Idle -> stringResource(R.string.update_auto_description, release.versionTag)
+                }
                 Text(
-                    text = description,
+                    text = text,
                     style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = if (state is AppUpdater.State.Failed) MaterialTheme.colorScheme.error
+                    else MaterialTheme.colorScheme.onSurfaceVariant,
                     lineHeight = 20.sp
                 )
+
+                (state as? AppUpdater.State.Downloading)?.let { d ->
+                    if (d.total > 0) {
+                        LinearProgressIndicator(
+                            progress = { (d.done.toFloat() / d.total).coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Text(
+                            text = "${d.done / 1024 / 1024} / ${d.total / 1024 / 1024} МБ",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
+                }
 
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
 
@@ -105,28 +134,34 @@ fun AppUpdateDialog(
                 ) {
                     OutlinedButton(
                         onClick = onPostpone,
+                        enabled = !busy,
                         modifier = Modifier
                             .weight(1f)
                             .height(50.dp),
                         shape = RoundedCornerShape(22.dp)
                     ) {
-                        Text(
-                            text = stringResource(com.amurcanov.tgwsproxy.R.string.later),
-                            fontWeight = FontWeight.SemiBold
-                        )
+                        Text(stringResource(R.string.later), fontWeight = FontWeight.SemiBold)
                     }
-
+                    val (label, action) = when (state) {
+                        AppUpdater.State.NeedPermission, AppUpdater.State.Installing ->
+                            stringResource(R.string.update_install) to onInstall
+                        is AppUpdater.State.Failed -> stringResource(R.string.update_retry) to onUpdate
+                        else -> stringResource(R.string.update_action) to onUpdate
+                    }
                     Button(
-                        onClick = onUpdate,
+                        onClick = action,
+                        enabled = !busy,
                         modifier = Modifier
                             .weight(1f)
                             .height(50.dp),
                         shape = RoundedCornerShape(22.dp)
                     ) {
-                        Text(
-                            text = actionLabel,
-                            fontWeight = FontWeight.Bold
-                        )
+                        Text(label, fontWeight = FontWeight.Bold)
+                    }
+                }
+                if (state is AppUpdater.State.Failed) {
+                    TextButton(onClick = onOpenPage, modifier = Modifier.align(Alignment.CenterHorizontally)) {
+                        Text(stringResource(R.string.update_open_page))
                     }
                 }
             }

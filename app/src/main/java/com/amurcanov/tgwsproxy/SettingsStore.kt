@@ -1,5 +1,7 @@
 package com.amurcanov.tgwsproxy
 
+import kotlinx.coroutines.flow.first
+
 import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
@@ -15,6 +17,17 @@ import kotlinx.coroutines.flow.map
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "proxy_settings")
 
 class SettingsStore(private val context: Context) {
+    /** Все настройки текстом для архива логов; ключ прокси скрыт. */
+    suspend fun dumpForLogs(): String {
+        val prefs = context.dataStore.data.first().asMap()
+        return prefs.entries.sortedBy { it.key.name }.joinToString("\n") { (k, v) ->
+            val value = if (k.name.contains("secret", ignoreCase = true)) {
+                val s = v.toString()
+                if (s.length > 4) s.take(2) + "…(" + s.length + " симв.)" else "…"
+            } else v.toString()
+            "${k.name} = $value"
+        }
+    }
 
     companion object {
         const val DEFAULT_DIRECT_DC2_IP = "149.154.167.220"
@@ -59,6 +72,10 @@ class SettingsStore(private val context: Context) {
         val UPDATE_DIALOG_LAST_ACTION_AT = longPreferencesKey("update_dialog_last_action_at")
         val DIRECT_DC_DEFAULTS_MIGRATED = booleanPreferencesKey("direct_dc_defaults_migrated")
         val DIRECT_DC_DEFAULTS_V2_MIGRATED = booleanPreferencesKey("direct_dc_defaults_v2_migrated")
+        val CF_WORKER_DOMAINS = stringPreferencesKey("cf_worker_domains")
+        val DPI_MODE = stringPreferencesKey("dpi_mode")
+        val DPI_FIXED = stringPreferencesKey("dpi_fixed")
+        val DPI_CLEAN_IPS = stringPreferencesKey("dpi_clean_ips")
     }
 
     val isReady: Flow<Boolean> = context.dataStore.data.map { true }
@@ -87,6 +104,29 @@ class SettingsStore(private val context: Context) {
     val customCfDomain: Flow<String> = context.dataStore.data.map { it[Keys.CUSTOM_CF_DOMAIN] ?: "" }
     val autoStartOnBoot: Flow<Boolean> = context.dataStore.data.map { it[Keys.AUTO_START_ON_BOOT] ?: false }
     val secretKey: Flow<String> = context.dataStore.data.map { it[Keys.SECRET_KEY] ?: "" }
+    val cfWorkerDomains: Flow<String> = context.dataStore.data.map { it[Keys.CF_WORKER_DOMAINS] ?: "" }
+    /** auto | off | fixed */
+    val dpiMode: Flow<String> = context.dataStore.data.map { it[Keys.DPI_MODE] ?: "auto" }
+    val dpiFixed: Flow<String> = context.dataStore.data.map { it[Keys.DPI_FIXED] ?: "http" }
+    val dpiCleanIps: Flow<String> = context.dataStore.data.map { it[Keys.DPI_CLEAN_IPS] ?: "" }
+
+    suspend fun saveCloudflare(
+        workerDomains: String,
+        customCfDomainEnabled: Boolean,
+        customCfDomain: String,
+        dpiMode: String,
+        dpiFixed: String,
+        dpiCleanIps: String,
+    ) {
+        context.dataStore.edit {
+            it[Keys.CF_WORKER_DOMAINS] = workerDomains
+            it[Keys.CUSTOM_CF_DOMAIN_ENABLED] = customCfDomainEnabled
+            it[Keys.CUSTOM_CF_DOMAIN] = customCfDomain
+            it[Keys.DPI_MODE] = dpiMode
+            it[Keys.DPI_FIXED] = dpiFixed
+            it[Keys.DPI_CLEAN_IPS] = dpiCleanIps
+        }
+    }
 
     val logShowDebug: Flow<Boolean> = context.dataStore.data.map { it[Keys.LOG_SHOW_DEBUG] ?: false }
     val logShowInfo: Flow<Boolean> = context.dataStore.data.map { it[Keys.LOG_SHOW_INFO] ?: DEFAULT_LOG_SHOW_INFO }

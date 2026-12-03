@@ -43,7 +43,9 @@ pub const RESERVED_FIRST_BYTE: u8 = 0xEF;
 
 pub const BRIDGE_READ_TIMEOUT: Duration = Duration::from_secs(120);
 pub const BRIDGE_PING_INTERVAL: Duration = Duration::from_secs(30);
-pub const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+// На мобильной отдаче кусок фото в 64 КБ может уходить дольше 5 с; зависание
+// ловит сторож сессии, а этот таймаут — только последняя страховка.
+pub const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 pub const WS_CONTROL_TIMEOUT: Duration = Duration::from_secs(2);
 pub const WS_BRIDGE_CHUNK_SIZE: usize = 64 * 1024;
 pub const POOLED_FRAME_CAP: usize = WS_BRIDGE_CHUNK_SIZE + 32;
@@ -59,7 +61,9 @@ pub const FRONTING_SNI: &str = "sprinthost.ru";
 
 // proxy/pool.py::_CfWorkerPool
 pub const CF_WORKER_POOL_MAX_AGE: f64 = 100.0;
-pub const CF_WORKER_PER_DC_LIMIT: usize = 1;
+// Оригинал держит 1; на мобильном Telegram открывает несколько соединений
+// к DC сразу, поэтому держим два готовых.
+pub const CF_WORKER_PER_DC_LIMIT: usize = 2;
 
 // WS пути — proxy/utils.py
 pub const WS_PATH: &str = "/apiws";
@@ -80,7 +84,9 @@ pub static RECV_BUF: AtomicI32 = AtomicI32::new(DEFAULT_RECV_BUF as i32);
 pub static SEND_BUF: AtomicI32 = AtomicI32::new(DEFAULT_SEND_BUF as i32);
 pub static BUFFER_SIZE: AtomicI32 = AtomicI32::new(256 * 1024);
 pub static POOL_SIZE: AtomicI32 = AtomicI32::new(DEFAULT_POOL_SZ);
-pub static LOG_VERBOSE: AtomicBool = AtomicBool::new(false);
+// Отладочные строки пишем всегда: экран журнала их фильтрует, а в архив
+// логов они нужны целиком (в том числе проверки до запуска прокси).
+pub static LOG_VERBOSE: AtomicBool = AtomicBool::new(true);
 // proxy/config.py::ProxyConfig — мобильные эквиваленты
 pub static DISABLE_SECURE: AtomicBool = AtomicBool::new(true);
 pub static FORCE_TEST_DC: AtomicBool = AtomicBool::new(false);

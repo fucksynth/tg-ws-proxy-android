@@ -33,8 +33,17 @@ object ProxyController {
         val customCfDomain = settingsStore.customCfDomain.first().trim()
         val secretKey = ensureSecretKey(settingsStore)
 
+        val hasWorker = settingsStore.cfWorkerDomains.first()
+            .split(',', ';', ' ', '\n').any { it.contains('.') }
+
         val parsedIps = buildList {
-            if (!isDcAuto) {
+            if (isDcAuto) {
+                // Как в tg-ws-proxy: часть DC идёт напрямую на веб-адрес Telegram,
+                // остальное — через воркер/Cloudflare. С воркером Flowseal советует
+                // напрямую только DC4, иначе фото и видео грузятся через раз.
+                if (!hasWorker) appendDc(2, SettingsStore.DEFAULT_DIRECT_DC2_IP)
+                appendDc(4, SettingsStore.DEFAULT_DIRECT_DC4_IP)
+            } else {
                 appendDc(1, settingsStore.dc1.first())
                 appendDc(2, settingsStore.dc2.first())
                 appendDc(3, settingsStore.dc3.first())

@@ -1,5 +1,7 @@
 package com.amurcanov.tgwsproxy
 
+import kotlinx.coroutines.isActive
+
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -16,6 +18,7 @@ import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlin.time.Duration.Companion.milliseconds
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -58,6 +61,8 @@ class ProxyService : Service() {
         
         private const val NOTIFICATION_ID = 101
         private const val CHANNEL_ID = "TG_WS_Proxy_Service_v4"
+        private const val UPDATE_CHANNEL_ID = "TG_WS_Proxy_Updates"
+        private const val UPDATE_NOTIFICATION_ID = 77
         private const val TAG = "ProxyService"
 
         // Wakelock refresh interval (25 min, re-acquire before 30-min timeout)
@@ -77,7 +82,9 @@ class ProxyService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        LogArchive.start(this)
         createNotificationChannel()
+        startUpdateWatch()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -115,6 +122,13 @@ class ProxyService : Service() {
         // and re-deliver the last intent, so we don't lose the config.
         return START_REDELIVER_INTENT
     }
+
+    private fun normalizeDomains(raw: String): String =
+        raw.split(',', ';', ' ', '\n')
+            .map { it.trim().removePrefix("https://").removePrefix("http://").trimEnd('/').lowercase() }
+            .filter { it.contains('.') }
+            .distinct()
+            .joinToString(",")
 
     private fun isPortAvailable(bindIp: String, port: Int): Boolean {
         return try {
@@ -180,6 +194,15 @@ class ProxyService : Service() {
                 NativeProxy.setPoolSize(poolSize)
                 NativeProxy.setCfProxyCacheDir(cacheDir.absolutePath)
                 NativeProxy.setCfProxyConfig(cfEnabled, cfPriority, cfDomain)
+                // Свои Worker'ы и обход DPI — читаем из настроек напрямую,
+                // чтобы работало и при перезапуске сервиса системой.
+                val store = SettingsStore(this)
+                val workers = runBlocking { store.cfWorkerDomains.first() }
+                val dpiMode = runBlocking { store.dpiMode.first() }
+                val dpiFixed = runBlocking { store.dpiFixed.first() }
+                val dpiIps = runBlocking { store.dpiCleanIps.first() }
+                NativeProxy.setCfWorkerDomains(normalizeDomains(workers))
+                NativeProxy.setDpiConfig(dpiMode, dpiFixed, dpiIps)
                 val result = NativeProxy.startProxy(bindIp, port, ips, secretKey, 1)
                 if (result == 0) {
                     serviceScope.launch {
@@ -438,6 +461,60 @@ class ProxyService : Service() {
             _isVerifiedRunning.value = false
         }
         ProxyTileService.requestSync(this)
+    }
+
+    /** Раз в час смотрит, не пора ли проверить GitHub (по интервалу из настроек). */
+    private fun startUpdateWatch() {
+        serviceScope.launch {
+            val store = SettingsStore(this@ProxyService)
+            kotlinx.coroutines.delay(60_000)
+            while (isActive) {
+                runCatching {
+                    val hours = store.updateCheckIntervalHours.first()
+                    if (hours != UPDATE_CHECK_NEVER) {
+                        val interval = updateIntervalHoursToMillis(hours) ?: (12L * 60 * 60 * 1000)
+                        val now = System.currentTimeMillis()
+                        if (now - store.updateLastCheckAt.first() >= interval) {
+                            val local = "v${BuildConfig.VERSION_NAME.removePrefix("v")}"
+                            val rel = fetchLatestReleaseInfo(local)
+                            store.saveUpdateState(
+                                lastCheckAt = now,
+                                latestVersion = rel?.versionTag ?: "",
+                                error = if (rel == null) getString(R.string.update_check_failed_short) else ""
+                            )
+                            if (rel != null && isNewerVersion(local, rel.versionTag)) {
+                                notifyUpdate(rel.versionTag)
+                            }
+                        }
+                    }
+                }
+                kotlinx.coroutines.delay(60L * 60 * 1000)
+            }
+        }
+    }
+
+    private fun notifyUpdate(version: String) {
+        val manager = getSystemService(NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            manager.createNotificationChannel(
+                NotificationChannel(UPDATE_CHANNEL_ID, getString(R.string.update_channel_name), NotificationManager.IMPORTANCE_DEFAULT)
+            )
+        }
+        val open = PendingIntent.getActivity(
+            this, 7,
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val n = NotificationCompat.Builder(this, UPDATE_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle(getString(R.string.update_available_title))
+            .setContentText(getString(R.string.update_notify_text, version))
+            .setContentIntent(open)
+            .setAutoCancel(true)
+            .build()
+        runCatching { manager.notify(UPDATE_NOTIFICATION_ID, n) }
     }
 
     private fun createNotificationChannel() {

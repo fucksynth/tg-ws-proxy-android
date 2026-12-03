@@ -12,8 +12,8 @@ android {
     defaultConfig {
         applicationId = "com.amurcanov.tgwsproxy"
         targetSdk = 35
-        versionCode = 123
-        versionName = "1.2.3"
+        versionCode = 210
+        versionName = "2.1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -59,9 +59,9 @@ android {
         create("release") {
             val keyFile = localProperties.getProperty("KEYSTORE_FILE")
             if (keyFile != null) {
-                // Резолвим путь: если начинается с "..", берём от корня проекта
+                // ÃÂ ÃÂµÃÂ·ÃÂ¾ÃÂ»ÃÂ²ÃÂ¸ÃÂ¼ ÃÂ¿Ã‘Æ’Ã‘â€šÃ‘Å’: ÃÂµÃ‘ÂÃÂ»ÃÂ¸ ÃÂ½ÃÂ°Ã‘â€¡ÃÂ¸ÃÂ½ÃÂ°ÃÂµÃ‘â€šÃ‘ÂÃ‘Â Ã‘Â "..", ÃÂ±ÃÂµÃ‘â‚¬Ã‘â€˜ÃÂ¼ ÃÂ¾Ã‘â€š ÃÂºÃÂ¾Ã‘â‚¬ÃÂ½Ã‘Â ÃÂ¿Ã‘â‚¬ÃÂ¾ÃÂµÃÂºÃ‘â€šÃÂ°
                 val resolvedFile = if (keyFile.startsWith("..")) {
-                    // ../release.keystore -> корень проекта / release.keystore
+                    // ../release.keystore -> ÃÂºÃÂ¾Ã‘â‚¬ÃÂµÃÂ½Ã‘Å’ ÃÂ¿Ã‘â‚¬ÃÂ¾ÃÂµÃÂºÃ‘â€šÃÂ° / release.keystore
                     file(rootDir.resolve(keyFile.substring(3)))
                 } else {
                     file(keyFile)
@@ -98,9 +98,9 @@ android {
             
             if (resolvedFile != null && resolvedFile.exists()) {
                 signingConfig = signingConfigs.getByName("release")
-                println("✅ Signing config applied: ${resolvedFile.absolutePath}")
+                println("Ã¢Å“â€¦ Signing config applied: ${resolvedFile.absolutePath}")
             } else {
-                println("⚠️ WARNING: Keystore not found, using debug signing")
+                println("Ã¢Å¡Â Ã¯Â¸Â WARNING: Keystore not found, using debug signing")
                 println("   Looked for: ${resolvedFile?.absolutePath ?: keyFile}")
             }
         }
@@ -113,7 +113,13 @@ android {
         compose = true
         buildConfig = true
     }
-    // composeOptions removed — AGP 9.x handles Compose compiler internally
+    // composeOptions removed Ã¢â‚¬â€ AGP 9.x handles Compose compiler internally
+    testOptions {
+        unitTests {
+            isIncludeAndroidResources = true
+            all { it.systemProperty("roborazzi.test.record", "true") }
+        }
+    }
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
@@ -145,4 +151,12 @@ dependencies {
     debugImplementation("com.squareup.leakcanary:leakcanary-android:2.14")
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.appcompat:appcompat:1.6.1")
+
+    // ÃÂ¡ÃÂ½ÃÂ¸ÃÂ¼ÃÂºÃÂ¸ Ã‘ÂÃÂºÃ‘â‚¬ÃÂ°ÃÂ½ÃÂ¾ÃÂ² ÃÂ² Ã‘â€šÃÂµÃ‘ÂÃ‘â€šÃÂ°Ã‘â€¦ (ÃÂ² APK ÃÂ½ÃÂµ ÃÂ¿ÃÂ¾ÃÂ¿ÃÂ°ÃÂ´ÃÂ°Ã‘Å½Ã‘â€š)
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.18.1")
+    testImplementation("io.github.takahirom.roborazzi:roborazzi:1.80.0")
+    testImplementation("io.github.takahirom.roborazzi:roborazzi-compose:1.80.0")
+    testImplementation("androidx.compose.ui:ui-test-junit4")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
 }

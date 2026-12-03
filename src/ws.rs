@@ -16,6 +16,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
+use crate::dpi::{Desync, DpiStream};
 
 // ---------------------------------------------------------------------------
 // WS opcodes — proxy/raw_websocket.py
@@ -178,13 +179,13 @@ impl From<std::io::Error> for WsError {
 // ---------------------------------------------------------------------------
 
 enum WsReader {
-    Tls(BufReader<tokio::io::ReadHalf<TlsStream<TcpStream>>>),
-    Plain(BufReader<tokio::io::ReadHalf<TcpStream>>),
+    Tls(BufReader<tokio::io::ReadHalf<TlsStream<DpiStream>>>),
+    Plain(BufReader<tokio::io::ReadHalf<DpiStream>>),
 }
 
 enum WsWriter {
-    Tls(tokio::io::WriteHalf<TlsStream<TcpStream>>),
-    Plain(tokio::io::WriteHalf<TcpStream>),
+    Tls(tokio::io::WriteHalf<TlsStream<DpiStream>>),
+    Plain(tokio::io::WriteHalf<DpiStream>),
 }
 
 pub struct RawWebSocket {
@@ -193,9 +194,45 @@ pub struct RawWebSocket {
     frag: tokio::sync::Mutex<Vec<u8>>,
     pub closed: AtomicBool,
     pub secure: bool,
+    /// IP, к которому идёт соединение (для исключения замерзших адресов).
+    peer: std::sync::Mutex<String>,
+    /// Когда последний раз пришёл любой фрейм (мс от WS_EPOCH), и сколько было pong.
+    last_rx_ms: std::sync::atomic::AtomicU64,
+    /// Когда последний раз фрейм целиком ушёл в сокет.
+    last_tx_ms: std::sync::atomic::AtomicU64,
+    pongs: std::sync::atomic::AtomicU64,
+}
+
+static WS_EPOCH: once_cell::sync::Lazy<std::time::Instant> =
+    once_cell::sync::Lazy::new(std::time::Instant::now);
+
+fn epoch_ms() -> u64 {
+    WS_EPOCH.elapsed().as_millis() as u64
 }
 
 impl RawWebSocket {
+    pub fn set_peer(&self, ip: String) {
+        *self.peer.lock().unwrap() = ip;
+    }
+
+    pub fn peer_ip(&self) -> String {
+        self.peer.lock().unwrap().clone()
+    }
+
+    /// Сколько миллисекунд назад пришёл последний фрейм.
+    pub fn rx_idle_ms(&self) -> u64 {
+        epoch_ms().saturating_sub(self.last_rx_ms.load(Ordering::Relaxed))
+    }
+
+    /// Сколько миллисекунд назад последний фрейм ушёл в сокет.
+    pub fn tx_idle_ms(&self) -> u64 {
+        epoch_ms().saturating_sub(self.last_tx_ms.load(Ordering::Relaxed))
+    }
+
+    pub fn pong_count(&self) -> u64 {
+        self.pongs.load(Ordering::Relaxed)
+    }
+
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Relaxed)
     }
@@ -210,7 +247,11 @@ impl RawWebSocket {
             return Err(WsError::Other("WebSocket closed".to_string()));
         }
         let frame = build_frame(OP_BINARY, data, true);
-        self.write_frame(&frame, WS_WRITE_TIMEOUT).await
+        let r = self.write_frame(&frame, WS_WRITE_TIMEOUT).await;
+        if r.is_ok() {
+            self.last_tx_ms.store(epoch_ms(), Ordering::Relaxed);
+        }
+        r
     }
 
     pub async fn send_batch(&self, parts: &[Vec<u8>]) -> Result<(), WsError> {
@@ -222,7 +263,9 @@ impl RawWebSocket {
             let frame = build_frame(OP_BINARY, part, true);
             let res = tokio::time::timeout(WS_WRITE_TIMEOUT, write_all_match(&mut writer, &frame)).await;
             match res {
-                Ok(Ok(())) => {}
+                Ok(Ok(())) => {
+                    self.last_tx_ms.store(epoch_ms(), Ordering::Relaxed);
+                }
                 Ok(Err(e)) => {
                     self.closed.store(true, Ordering::Relaxed);
                     return Err(WsError::Io(e));
@@ -241,6 +284,16 @@ impl RawWebSocket {
             return Err(WsError::Other("WebSocket closed".to_string()));
         }
         let frame = build_frame(OP_PING, &[], true);
+        self.write_frame(&frame, WS_CONTROL_TIMEOUT).await
+    }
+
+    /// Ping с данными (до 125 байт): Cloudflare возвращает их в pong сам,
+    /// до Telegram они не доходят. Нужен для проверки объёмом.
+    pub async fn send_ping_payload(&self, data: &[u8]) -> Result<(), WsError> {
+        if self.is_closed() {
+            return Err(WsError::Other("WebSocket closed".to_string()));
+        }
+        let frame = build_frame(OP_PING, &data[..data.len().min(125)], true);
         self.write_frame(&frame, WS_CONTROL_TIMEOUT).await
     }
 
@@ -301,7 +354,10 @@ impl RawWebSocket {
                     let _ = self.write_frame(&pong, WS_CONTROL_TIMEOUT).await;
                     continue;
                 }
-                OP_PONG => continue,
+                OP_PONG => {
+                    self.pongs.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
                 OP_CONT | OP_TEXT | OP_BINARY => {
                     let mut frag = self.frag.lock().await;
                     if fin && frag.is_empty() {
@@ -380,7 +436,10 @@ impl RawWebSocket {
                     let _ = self.write_frame(&pong, WS_CONTROL_TIMEOUT).await;
                     continue;
                 }
-                OP_PONG => continue,
+                OP_PONG => {
+                    self.pongs.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
                 OP_CONT | OP_TEXT | OP_BINARY => {
                     let mut frag = self.frag.lock().await;
                     if fin && frag.is_empty() {
@@ -404,7 +463,11 @@ impl RawWebSocket {
 
     async fn read_frame(&self) -> Result<(u8, Vec<u8>, bool), WsError> {
         let mut reader = self.reader.lock().await;
-        read_frame_match(&mut reader).await
+        let r = read_frame_match(&mut reader).await;
+        if r.is_ok() {
+            self.last_rx_ms.store(epoch_ms(), Ordering::Relaxed);
+        }
+        r
     }
 }
 
@@ -606,6 +669,14 @@ pub fn ws_handshake_timeout(total: Duration) -> Duration {
     }
 }
 
+pub fn tls_connector() -> TlsConnector {
+    TlsConnector::from(TLS_CONFIG.clone())
+}
+
+pub fn server_name_pub(domain: &str) -> ServerName<'static> {
+    server_name(domain)
+}
+
 fn server_name(domain: &str) -> ServerName<'static> {
     ServerName::try_from(domain.to_string())
         .unwrap_or_else(|_| ServerName::IpAddress("127.0.0.1".parse::<IpAddr>().unwrap().into()))
@@ -613,8 +684,9 @@ fn server_name(domain: &str) -> ServerName<'static> {
 
 // Типизированный handshake: возвращает готовый RawWebSocket без type-erasure.
 async fn handshake_tls(
-    read_half: tokio::io::ReadHalf<TlsStream<TcpStream>>,
-    mut write_half: tokio::io::WriteHalf<TlsStream<TcpStream>>,
+    read_half: tokio::io::ReadHalf<TlsStream<DpiStream>>,
+    mut write_half: tokio::io::WriteHalf<TlsStream<DpiStream>>,
+    host_name: &str,
     domain: &str,
     path: &str,
     timeout: Duration,
@@ -623,8 +695,8 @@ async fn handshake_tls(
     rand::thread_rng().fill_bytes(&mut ws_key_bytes);
     let ws_key = base64::engine::general_purpose::STANDARD.encode(ws_key_bytes);
     let req = format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {}\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: binary\r\n\r\n",
-        path, domain, ws_key
+        "GET {} HTTP/1.1\r\n{}: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {}\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: binary\r\n\r\n",
+        path, host_name, domain, ws_key
     );
     match tokio::time::timeout(timeout, write_half.write_all(req.as_bytes())).await {
         Ok(Ok(())) => {}
@@ -641,6 +713,10 @@ async fn handshake_tls(
             frag: tokio::sync::Mutex::new(Vec::new()),
             closed: AtomicBool::new(false),
             secure: true,
+            peer: std::sync::Mutex::new(String::new()),
+            last_rx_ms: std::sync::atomic::AtomicU64::new(epoch_ms()),
+            last_tx_ms: std::sync::atomic::AtomicU64::new(epoch_ms()),
+            pongs: std::sync::atomic::AtomicU64::new(0),
         });
     }
     let location = headers.get("location").cloned().unwrap_or_default();
@@ -653,8 +729,9 @@ async fn handshake_tls(
 }
 
 async fn handshake_plain(
-    read_half: tokio::io::ReadHalf<TcpStream>,
-    mut write_half: tokio::io::WriteHalf<TcpStream>,
+    read_half: tokio::io::ReadHalf<DpiStream>,
+    mut write_half: tokio::io::WriteHalf<DpiStream>,
+    host_name: &str,
     domain: &str,
     path: &str,
     timeout: Duration,
@@ -663,8 +740,8 @@ async fn handshake_plain(
     rand::thread_rng().fill_bytes(&mut ws_key_bytes);
     let ws_key = base64::engine::general_purpose::STANDARD.encode(ws_key_bytes);
     let req = format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {}\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: binary\r\n\r\n",
-        path, domain, ws_key
+        "GET {} HTTP/1.1\r\n{}: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {}\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: binary\r\n\r\n",
+        path, host_name, domain, ws_key
     );
     match tokio::time::timeout(timeout, write_half.write_all(req.as_bytes())).await {
         Ok(Ok(())) => {}
@@ -681,6 +758,10 @@ async fn handshake_plain(
             frag: tokio::sync::Mutex::new(Vec::new()),
             closed: AtomicBool::new(false),
             secure: false,
+            peer: std::sync::Mutex::new(String::new()),
+            last_rx_ms: std::sync::atomic::AtomicU64::new(epoch_ms()),
+            last_tx_ms: std::sync::atomic::AtomicU64::new(epoch_ms()),
+            pongs: std::sync::atomic::AtomicU64::new(0),
         });
     }
     let location = headers.get("location").cloned().unwrap_or_default();
@@ -800,10 +881,14 @@ pub async fn ws_connect_once_full(
         Err(_) => return Err(WsError::Timeout),
     };
     set_sock_opts(&raw_conn);
+    let peer_ip = raw_conn.peer_addr().map(|a| a.ip().to_string()).unwrap_or_default();
+    let raw_conn = DpiStream::new(raw_conn, Desync::NONE);
 
     if !secure {
         let (read_half, write_half) = tokio::io::split(raw_conn);
-        return handshake_plain(read_half, write_half, domain, path, timeout).await;
+        let ws = handshake_plain(read_half, write_half, "Host", domain, path, timeout).await?;
+        ws.set_peer(peer_ip);
+        return Ok(ws);
     }
 
     let sni_name = sni.unwrap_or(domain);
@@ -833,7 +918,75 @@ pub async fn ws_connect_once_full(
         };
 
     let (read_half, write_half) = tokio::io::split(tls_conn);
-    handshake_tls(read_half, write_half, domain, path, timeout).await
+    let ws = handshake_tls(read_half, write_half, "Host", domain, path, timeout).await?;
+    ws.set_peer(peer_ip);
+    Ok(ws)
+}
+
+// ---------------------------------------------------------------------------
+// ws_connect_custom — подключение с явными портом/SNI/Host и нарезкой (обход DPI)
+// ---------------------------------------------------------------------------
+
+pub struct ConnectOpts {
+    /// IP или домен, к которому открываем TCP.
+    pub dial: String,
+    pub port: u16,
+    pub host_header_name: String,
+    pub host_header_value: String,
+    pub path: String,
+    pub timeout: Duration,
+    /// SNI, если отличается от домена (регистр, фронтинг).
+    pub sni: Option<String>,
+    pub secure: bool,
+    pub desync: Desync,
+}
+
+async fn dial_tcp(dial: &str, port: u16, timeout: Duration) -> Result<TcpStream, WsError> {
+    let is_ip = dial.parse::<IpAddr>().is_ok();
+    let first = tokio::time::timeout(timeout, TcpStream::connect((dial, port))).await;
+    match first {
+        Ok(Ok(c)) => return Ok(c),
+        Ok(Err(e)) if is_ip => return Err(WsError::Io(e)),
+        Err(_) if is_ip => return Err(WsError::Timeout),
+        _ => {}
+    }
+    // Системный DNS не помог (подмена/блок) — DoH.
+    let ip = crate::cfproxy::resolve_doh(dial)
+        .await
+        .ok_or_else(|| WsError::Other(format!("dns {} failed", dial)))?;
+    match tokio::time::timeout(timeout, TcpStream::connect((ip.as_str(), port))).await {
+        Ok(Ok(c)) => Ok(c),
+        Ok(Err(e)) => Err(WsError::Io(e)),
+        Err(_) => Err(WsError::Timeout),
+    }
+}
+
+pub async fn ws_connect_custom(o: &ConnectOpts, domain: &str) -> Result<RawWebSocket, WsError> {
+    let path = if o.path.is_empty() { WS_PATH } else { o.path.as_str() };
+    let raw = dial_tcp(&o.dial, o.port, o.timeout).await?;
+    set_sock_opts(&raw);
+    let peer_ip = raw.peer_addr().map(|a| a.ip().to_string()).unwrap_or_default();
+    let raw = DpiStream::new(raw, o.desync);
+
+    if !o.secure {
+        let (r, w) = tokio::io::split(raw);
+        let ws = handshake_plain(r, w, &o.host_header_name, &o.host_header_value, path, o.timeout).await?;
+        ws.set_peer(peer_ip);
+        return Ok(ws);
+    }
+
+    let sni_name = o.sni.clone().unwrap_or_else(|| domain.to_string());
+    let connector = TlsConnector::from(TLS_CONFIG.clone());
+    let hs_timeout = o.timeout.min(Duration::from_secs(5));
+    let tls = match tokio::time::timeout(hs_timeout, connector.connect(server_name(&sni_name), raw)).await {
+        Ok(Ok(c)) => c,
+        Ok(Err(e)) => return Err(WsError::Io(e)),
+        Err(_) => return Err(WsError::Timeout),
+    };
+    let (r, w) = tokio::io::split(tls);
+    let ws = handshake_tls(r, w, &o.host_header_name, &o.host_header_value, path, o.timeout).await?;
+    ws.set_peer(peer_ip);
+    Ok(ws)
 }
 
 // wsConnect: пытается ip, при необходимости резолвит DoH

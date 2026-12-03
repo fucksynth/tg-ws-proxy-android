@@ -550,7 +550,10 @@ impl CfWorkerPool {
             let bucket = map.entry(dc).or_insert_with(VecDeque::new);
             let mut hit = None;
             while let Some(e) = bucket.pop_front() {
-                if now - e.created > CF_WORKER_POOL_MAX_AGE || e.ws.is_closed() {
+                if now - e.created > CF_WORKER_POOL_MAX_AGE
+                    || e.ws.is_closed()
+                    || crate::dpi::is_stalled_ip(&e.ws.peer_ip())
+                {
                     let ws = e.ws;
                     tokio::spawn(async move {
                         ws.close().await;
@@ -576,21 +579,17 @@ impl CfWorkerPool {
             }
             None => {
                 STATS.cf_pool_misses.fetch_add(1, Ordering::Relaxed);
+                self.schedule_refill(dc, fallback_dst, worker_domains).await;
                 None
             }
         }
     }
 
-    async fn schedule_refill(&self, dc: i32, fallback_dst: String, worker_domains: Vec<String>) {
-        {
-            let mut r = self.refilling.lock().await;
-            if r.contains(&dc) {
-                return;
-            }
-            r.insert(dc);
-        }
-        // PER_DC_LIMIT уважаем через проверку размера в refill.
-        let _ = (fallback_dst, worker_domains);
+    /// Порт _CfWorkerPool._schedule_refill. В прежней версии здесь была заглушка,
+    /// которая помечала DC как «пополняется» и больше никогда его не пополняла —
+    /// каждое соединение Telegram ждало холодного подключения к воркеру.
+    async fn schedule_refill(self: &Arc<Self>, dc: i32, fallback_dst: String, worker_domains: Vec<String>) {
+        self.refill_now(dc, fallback_dst, worker_domains).await;
     }
 
     pub async fn refill_now(
@@ -614,28 +613,33 @@ impl CfWorkerPool {
         let pool = self.clone();
         let cancel = self.cancel_token.clone();
         tokio::spawn(async move {
-            let _cancel = cancel;
-            {
-                let map = pool.idle.lock().await;
-                let cur = map.get(&dc).map(|b| b.len()).unwrap_or(0);
-                if cur >= CF_WORKER_PER_DC_LIMIT.min(POOL_SIZE.load(Ordering::Relaxed).max(0) as usize) {
-                    pool.refilling.lock().await.remove(&dc);
-                    return;
+            let target = CF_WORKER_PER_DC_LIMIT.min(POOL_SIZE.load(Ordering::Relaxed).max(0) as usize);
+            loop {
+                if cancel.is_cancelled() {
+                    break;
                 }
-            }
-            if let Some((ws, domain)) = pool
-                .connect_one(worker_domains.clone(), fallback_dst.clone(), dc)
-                .await
-            {
-                let mut map = pool.idle.lock().await;
-                map.entry(dc)
-                    .or_insert_with(VecDeque::new)
-                    .push_back(CfWorkerEntry {
-                        ws,
-                        created: now_monotonic(),
-                        worker_domain: domain,
-                    });
-                ldebug!("CF worker pool refilled DC{}: ready", dc);
+                let cur = {
+                    let map = pool.idle.lock().await;
+                    map.get(&dc).map(|b| b.len()).unwrap_or(0)
+                };
+                if cur >= target {
+                    break;
+                }
+                let t0 = std::time::Instant::now();
+                match pool.connect_one(worker_domains.clone(), fallback_dst.clone(), dc).await {
+                    Some((ws, domain)) => {
+                        let mut map = pool.idle.lock().await;
+                        map.entry(dc)
+                            .or_insert_with(VecDeque::new)
+                            .push_back(CfWorkerEntry {
+                                ws,
+                                created: now_monotonic(),
+                                worker_domain: domain,
+                            });
+                        ldebug!("CF worker pool refilled DC{} in {} ms", dc, t0.elapsed().as_millis());
+                    }
+                    None => break,
+                }
             }
             pool.refilling.lock().await.remove(&dc);
         });
@@ -647,15 +651,16 @@ impl CfWorkerPool {
         fallback_dst: String,
         dc: i32,
     ) -> Option<(RawWebSocket, String)> {
-        let secure = !DISABLE_SECURE.load(Ordering::Relaxed);
         let query = format!("dst={}&dc={}", fallback_dst, dc);
         let path = format!("/apiws?{}", query);
         for worker_domain in self.available_domains(worker_domains).await {
-            match ws_connect_full_opts(&worker_domain, &worker_domain, &path, 8.0, None, Some(secure))
-                .await
-            {
+            match crate::dpi::connect(&worker_domain, &worker_domain, &path, 8.0, true).await {
                 Ok(ws) => return Some((ws, worker_domain)),
                 Err(exc) => {
+                    ldebug!(
+                        "CF worker connect DC{} via {} for {} failed: {}",
+                        dc, worker_domain, fallback_dst, exc.compact()
+                    );
                     self.report_failure(&worker_domain, &exc).await;
                 }
             }
@@ -690,9 +695,45 @@ impl CfWorkerPool {
         domains
     }
 
-    pub async fn report_failure(&self, _worker_domain: &str, _exc: &WsError) {
-        // TODO: picks up 429/daily-limit handling — как в оригинале пока no-op.
-        return;
+    /// Порт _CfWorkerPool.report_failure: 429 — дневной лимит бесплатного
+    /// тарифа (до полуночи UTC), 5xx/сеть — пауза 60 с, прочее не трогаем.
+    pub async fn report_failure(&self, worker_domain: &str, exc: &WsError) {
+        const FAILURE_COOLDOWN: f64 = 60.0;
+        let now = now_unix_f64();
+        let mut ex = self.exhausted_until.lock().await;
+        if ex.get(worker_domain).copied().unwrap_or(0.0) > now {
+            return;
+        }
+        let (until, reason) = match exc {
+            WsError::Handshake(h) if h.status_code == 429 => {
+                (now + (86400.0 - (now % 86400.0)), "дневной лимит запросов".to_string())
+            }
+            WsError::Handshake(h) if h.status_code >= 500 => {
+                (now + FAILURE_COOLDOWN, format!("HTTP {}", h.status_code))
+            }
+            WsError::Handshake(_) => return,
+            WsError::Io(_) | WsError::Timeout => {
+                // Единственный воркер из-за сбоя сети не выключаем: иначе минуту
+                // всё идёт мимо него и сообщения висят до перезапуска прокси.
+                let alive = CF_WORKER_DOMAINS
+                    .read()
+                    .iter()
+                    .filter(|d| d.as_str() != worker_domain && ex.get(d.as_str()).copied().unwrap_or(0.0) <= now)
+                    .count();
+                if alive == 0 {
+                    return;
+                }
+                (now + FAILURE_COOLDOWN, exc.compact())
+            }
+            _ => return,
+        };
+        ex.insert(worker_domain.to_string(), until);
+        lwarn!(
+            "CF worker {} отключён на {} с: {}",
+            worker_domain,
+            (until - now).max(1.0) as i64,
+            reason
+        );
     }
 
     pub async fn warmup(self: &Arc<Self>, dc_opt_map: &HashMap<i32, String>) {
@@ -714,6 +755,10 @@ impl CfWorkerPool {
                 .await;
         }
         linfo!("CF worker pool warmup started for {} DC(s)", fallbacks.len());
+    }
+
+    pub fn cancel_token(&self) -> CancellationToken {
+        self.cancel_token.clone()
     }
 
     pub async fn close_all(&self) {
@@ -754,7 +799,48 @@ impl ProxyPools {
 
     pub async fn warmup(&self, dc_opt_map: &HashMap<i32, String>) {
         self.ws.warmup(dc_opt_map).await;
+        // Сначала ищем IP Cloudflare без заморозки (до 8 с), потом греем пул воркера.
+        // Поиск идёт отдельной задачей: если он не уложился в 8 с, пул
+        // стартует, а поиск доходит до конца и сохраняет найденное.
+        let workers = CF_WORKER_DOMAINS.read().clone();
+        let scan = {
+            let w = workers.clone();
+            tokio::spawn(async move { crate::dpi::ensure_scanned(&w).await })
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(8), scan).await;
         self.cf_worker.warmup(dc_opt_map).await;
+        // Проверка объёмом через эхо воркера: если текущий способ замерзает,
+        // подбираем другой и пересоздаём пул на нём.
+        {
+            let pool = self.cf_worker.clone();
+            let map = dc_opt_map.clone();
+            let workers = CF_WORKER_DOMAINS.read().clone();
+            tokio::spawn(async move {
+                // Дождаться поиска IP: объём проверяем через найденные.
+                crate::dpi::ensure_scanned(&workers).await;
+                let mut changed = false;
+                for w in &workers {
+                    changed |= crate::dpi::verify_worker(w, true).await;
+                }
+                if changed && !pool.cancel_token().is_cancelled() {
+                    pool.close_all().await;
+                    pool.warmup(&map).await;
+                }
+            });
+        }
+        // Повторная проверка раз в 20 минут.
+        let cancel = self.cf_worker.cancel_token();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    _ = tokio::time::sleep(Duration::from_secs(20 * 60 + 5)) => {
+                        let workers = CF_WORKER_DOMAINS.read().clone();
+                        crate::dpi::ensure_scanned(&workers).await;
+                    }
+                }
+            }
+        });
     }
 
     pub async fn close_all(&self) {
@@ -805,33 +891,91 @@ pub async fn bridge_ws<R, W>(
     W: AsyncWriteExt + Unpin + Send + 'static,
 {
     let dc_tag = format!("DC{}{}", dc, if is_media { "m" } else { "" });
+    // Своя копия токена: сторож может закрыть только эту сессию.
+    let cancel_token = cancel_token.child_token();
     let ws = Arc::new(ws);
     let last_activity = Arc::new(Mutex::new(std::time::Instant::now()));
     let cancel = Arc::new(tokio::sync::Notify::new());
     let start = now_monotonic();
+    // Сколько байт клиент отправил после последнего ответа сервера.
+    let waiting = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let close_reason_down = Arc::new(Mutex::new(String::new()));
 
     let mut conn_read = conn_read;
     let mut conn_write = conn_write;
 
-    // ping keepalive (мобильное улучшение поверх оригинала).
+    // Keepalive + сторож замерзших соединений. У части провайдеров соединение
+    // с Cloudflare после ~16 КБ перестаёт пропускать пакеты, но не рвётся:
+    // Telegram ждёт минутами, сообщения и медиа висят до перезапуска прокси.
+    // Если на запрос нет ни данных, ни ответа на ping — закрываем сессию
+    // (Telegram сразу переподключится) и больше не ходим через этот IP.
     let ws_ping = ws.clone();
     let la_ping = last_activity.clone();
     let cancel_ping = cancel.clone();
     let cancel_token_ping = cancel_token.clone();
+    let waiting_ping = waiting.clone();
+    let reason_ping = close_reason_down.clone();
+    let label_ping = label.clone();
+    let dc_tag_ping = dc_tag.clone();
     let ping_task = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(BRIDGE_PING_INTERVAL);
+        const PROBE_BUSY_MS: u64 = 4_000;
+        const PROBE_IDLE_MS: u64 = 15_000;
+        const PROBE_WAIT: Duration = Duration::from_secs(6);
+        const TX_STUCK_MS: u64 = 10_000;
+        let _ = tokio::time::timeout(Duration::from_secs(2), ws_ping.send_ping()).await;
+        let mut last_ping = std::time::Instant::now();
+        let mut probe: Option<std::time::Instant> = None;
+        let mut interval = tokio::time::interval(Duration::from_secs(1));
         interval.tick().await;
         loop {
             tokio::select! {
                 _ = cancel_token_ping.cancelled() => return,
                 _ = cancel_ping.notified() => return,
                 _ = interval.tick() => {
+                    let rx_idle = ws_ping.rx_idle_ms();
+                    if let Some(t) = probe {
+                        if (rx_idle as u128) < t.elapsed().as_millis() {
+                            probe = None; // после ping что-то пришло — живо
+                        } else if t.elapsed() >= PROBE_WAIT && ws_ping.tx_idle_ms() >= TX_STUCK_MS {
+                            // Ни ответа, ни движения отправки: медленная, но живая
+                            // загрузка фото сюда не попадает — её куски уходят.
+                            let ip = ws_ping.peer_ip();
+                            lwarn!(
+                                "[{}] {} соединение замерло ({} с без ответа, IP {}), переподключаю",
+                                label_ping, dc_tag_ping, rx_idle / 1000, ip
+                            );
+                            *reason_ping.lock().await = "upstream: stalled".to_string();
+                            crate::dpi::report_stall(&ip);
+                            cancel_token_ping.cancel();
+                            return;
+                        }
+                        continue;
+                    }
+                    let pending = waiting_ping.load(Ordering::Relaxed);
+                    let busy = pending > 0;
+                    if (busy && rx_idle >= PROBE_BUSY_MS) || rx_idle >= PROBE_IDLE_MS {
+                        // Отправка может стоять за застрявшим фото — не ждём её.
+                        if let Ok(Err(_)) =
+                            tokio::time::timeout(Duration::from_secs(2), ws_ping.send_ping()).await
+                        {
+                            cancel_ping.notify_waiters();
+                            return;
+                        }
+                        last_ping = std::time::Instant::now();
+                        // Без ответов на ping сторожим только крупную отправку без
+                        // ответа (фото, файл): мелкие подтверждения ответа не ждут.
+                        if ws_ping.pong_count() > 0 || pending >= 1024 {
+                            probe = Some(last_ping);
+                        }
+                        continue;
+                    }
                     let idle = la_ping.lock().await.elapsed();
-                    if idle > BRIDGE_PING_INTERVAL {
+                    if idle > BRIDGE_PING_INTERVAL && last_ping.elapsed() > BRIDGE_PING_INTERVAL {
                         if ws_ping.send_ping().await.is_err() {
                             cancel_ping.notify_waiters();
                             return;
                         }
+                        last_ping = std::time::Instant::now();
                     }
                 }
             }
@@ -847,6 +991,7 @@ pub async fn bridge_ws<R, W>(
     let up_packets = Arc::new(std::sync::atomic::AtomicI64::new(0));
     let up_bytes_c = up_bytes.clone();
     let up_packets_c = up_packets.clone();
+    let waiting_up = waiting.clone();
     let close_reason_up = Arc::new(Mutex::new(String::new()));
     let close_reason_up_c = close_reason_up.clone();
     let up_task = tokio::spawn(async move {
@@ -894,11 +1039,12 @@ pub async fn bridge_ws<R, W>(
             up_bytes_c.fetch_add(n as i64, Ordering::Relaxed);
             up_packets_c.fetch_add(1, Ordering::Relaxed);
             *la_up.lock().await = std::time::Instant::now();
+            waiting_up.fetch_add(n, Ordering::Relaxed);
 
             clt_dec.xor(chunk);
             tg_enc.xor(chunk);
 
-            let send_err = {
+            let send_fut = async {
                 if let Some(sp) = splitter.as_mut() {
                     let parts = sp.split(chunk);
                     if parts.len() > 1 {
@@ -911,6 +1057,11 @@ pub async fn bridge_ws<R, W>(
                 } else {
                     ws_up.send(chunk).await.is_err()
                 }
+            };
+            // Сторож может закрыть сессию, пока отправка стоит в замёрзшем сокете.
+            let send_err = tokio::select! {
+                _ = cancel_token_up.cancelled() => break,
+                r = send_fut => r,
             };
             if send_err {
                 *close_reason_up_c.lock().await = "upstream: send_failed".to_string();
@@ -929,7 +1080,7 @@ pub async fn bridge_ws<R, W>(
     let down_packets = Arc::new(std::sync::atomic::AtomicI64::new(0));
     let down_bytes_c = down_bytes.clone();
     let down_packets_c = down_packets.clone();
-    let close_reason_down = Arc::new(Mutex::new(String::new()));
+    let waiting_down = waiting.clone();
     let close_reason_down_c = close_reason_down.clone();
     let down_task = tokio::spawn(async move {
         loop {
@@ -959,6 +1110,7 @@ pub async fn bridge_ws<R, W>(
             down_bytes_c.fetch_add(n as i64, Ordering::Relaxed);
             down_packets_c.fetch_add(1, Ordering::Relaxed);
             *la_down.lock().await = std::time::Instant::now();
+            waiting_down.store(0, Ordering::Relaxed);
 
             tg_dec.xor(&mut data);
             clt_enc.xor(&mut data);
@@ -988,7 +1140,7 @@ pub async fn bridge_ws<R, W>(
     };
     let elapsed = now_monotonic() - start;
     linfo!(
-        "[{}] {} WS session closed ({}): ^{}{} ({} pkts) v{}{} ({} pkts) in {:.1}s",
+        "[{}] {} WS session closed ({}): ^{}{} ({} pkts) v{}{} ({} pkts) in {:.1}s via {}",
         label,
         dc_tag,
         close_reason,
@@ -998,7 +1150,8 @@ pub async fn bridge_ws<R, W>(
         human_bytes(down_bytes.load(Ordering::Relaxed)),
         "",
         down_packets.load(Ordering::Relaxed),
-        elapsed
+        elapsed,
+        ws.peer_ip()
     );
 
     ws.close().await;
@@ -1385,7 +1538,6 @@ where
             );
             Some(ws)
         } else {
-            let secure = !DISABLE_SECURE.load(Ordering::Relaxed);
             let query = format!("dst={}&dc={}", fallback_dst, dc);
             let path = format!("/apiws?{}", query);
             let mut found = None;
@@ -1394,17 +1546,14 @@ where
                     "[{}] DC{}{} -> trying CF worker {} for {}",
                     label, dc, m_tag, worker_domain, fallback_dst
                 );
-                match ws_connect_full_opts(
-                    &worker_domain,
-                    &worker_domain,
-                    &path,
-                    10.0,
-                    None,
-                    Some(secure),
-                )
-                .await
+                let t0 = std::time::Instant::now();
+                match crate::dpi::connect(&worker_domain, &worker_domain, &path, 10.0, true).await
                 {
                     Ok(ws) => {
+                        linfo!(
+                            "[{}] DC{}{} CF worker connected in {} ms",
+                            label, dc, m_tag, t0.elapsed().as_millis()
+                        );
                         found = Some(ws);
                         break;
                     }
