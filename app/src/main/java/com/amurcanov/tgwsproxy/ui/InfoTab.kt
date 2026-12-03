@@ -106,7 +106,7 @@ private const val DeveloperProfileUrl = "https://github.com/fucksynth"
 private const val OriginalAndroidUrl = "https://github.com/amurcanov/tg-ws-proxy-android"
 private const val OriginalProjectUrl = "https://github.com/Flowseal/tg-ws-proxy"
 private const val ProxyReferenceUrl = "https://github.com/Flowseal/tg-ws-proxy/issues/389"
-private const val AndroidAppDonateUrl = ""
+private const val AndroidAppDonateUrl = "https://new.donatepay.ru/donate/fucksynth"
 private const val OriginalIdeaDonateUrl = ""
 
 private val DonateActionButtonColor = Color(0xFF00AEA5)
@@ -134,7 +134,6 @@ fun InfoTab(settingsStore: SettingsStore) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var showHelpDialog by remember { mutableStateOf(false) }
-    var showDonateDialog by remember { mutableStateOf(false) }
     var actionsExpanded by rememberSaveable { mutableStateOf(true) }
     var projectExpanded by rememberSaveable { mutableStateOf(true) }
     var isCheckingUpdates by remember { mutableStateOf(false) }
@@ -206,7 +205,7 @@ fun InfoTab(settingsStore: SettingsStore) {
             )
         }
 
-            InfoHeroCard(onSupportClick = { showDonateDialog = true })
+            InfoHeroCard(onSupportClick = { openUrlInBrowser(context, AndroidAppDonateUrl) })
 
             ExpandableSectionCard(
             title = stringResource(R.string.actions),
@@ -411,9 +410,6 @@ fun InfoTab(settingsStore: SettingsStore) {
 
     }
 
-    if (showDonateDialog) {
-        DonateDialog(onDismiss = { showDonateDialog = false })
-    }
 
     pendingManualRelease?.let { release ->
         AppUpdateDialog(

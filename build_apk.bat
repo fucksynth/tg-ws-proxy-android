@@ -64,15 +64,15 @@ if exist "%APK_DIR%\universal\release\app-universal-release.apk" (
 )
 
 if exist "%APK_DIR%\arm64\release\app-arm64-release.apk" (
-    copy /Y "%APK_DIR%\arm64\release\app-arm64-release.apk" "app\release\%RELEASE_PREFIX%-v8a-minsdk24.apk" >nul
-    for %%F in ("app\release\%RELEASE_PREFIX%-v8a-minsdk24.apk") do echo   [OK] %%~nxF  [%%~zF bytes]
+    copy /Y "%APK_DIR%\arm64\release\app-arm64-release.apk" "app\release\%RELEASE_PREFIX%-arm64.apk" >nul
+    for %%F in ("app\release\%RELEASE_PREFIX%-arm64.apk") do echo   [OK] %%~nxF  [%%~zF bytes]
 ) else (
     echo   [!!] arm64-v8a APK not found
 )
 
 if exist "%APK_DIR%\arm32\release\app-arm32-release.apk" (
-    copy /Y "%APK_DIR%\arm32\release\app-arm32-release.apk" "app\release\%RELEASE_PREFIX%-v7a-minsdk21.apk" >nul
-    for %%F in ("app\release\%RELEASE_PREFIX%-v7a-minsdk21.apk") do echo   [OK] %%~nxF  [%%~zF bytes]
+    copy /Y "%APK_DIR%\arm32\release\app-arm32-release.apk" "app\release\%RELEASE_PREFIX%-armv7.apk" >nul
+    for %%F in ("app\release\%RELEASE_PREFIX%-armv7.apk") do echo   [OK] %%~nxF  [%%~zF bytes]
 ) else (
     echo   [!!] armeabi-v7a APK not found
 )
@@ -82,8 +82,8 @@ echo === DONE ===
 echo Output directory: app\release\
 echo.
 echo   %RELEASE_PREFIX%-universal.apk    - все архитектуры в одном APK
-echo   %RELEASE_PREFIX%-v8a-minsdk24.apk - только 64-bit ARM
-echo   %RELEASE_PREFIX%-v7a-minsdk21.apk - только 32-bit ARM
+echo   %RELEASE_PREFIX%-arm64.apk - только 64-bit ARM
+echo   %RELEASE_PREFIX%-armv7.apk - только 32-bit ARM
 
 echo.
 pause

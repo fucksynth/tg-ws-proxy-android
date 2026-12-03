@@ -1,91 +1,107 @@
-<div align="center">
-  
-  # Telegram WS Proxy Android
-<br>
-  <img src="https://img.shields.io/badge/Android-SDK_24--36-3DDC84?style=for-the-badge&logo=android&logoColor=white" alt="Android SDK">
-  <img src="https://img.shields.io/badge/Rust-1.70+-000000?style=for-the-badge&logo=rust&logoColor=white" alt="Rust Version">
-  <img src="https://img.shields.io/badge/Kotlin-Native-7F52FF?style=for-the-badge&logo=kotlin&logoColor=white" alt="Kotlin">
-  <a href="https://github.com/fucksynth/tg-ws-proxy-android/stargazers">
-    <img src="https://img.shields.io/github/stars/fucksynth/tg-ws-proxy-android?style=for-the-badge&logo=github&color=ffca28&labelColor=24292e" alt="Stars">
-  </a>
-</div>
-<br>
+# TG WS Proxy Android
 
-**TG WS Proxy Android** — это локальный **MTProto-прокси** для Telegram на Android. Приложение помогает частично решать проблемы и в ряде сценариев ускоряет работу мессенджера, перенаправляя трафик через защищённые CloudFlare WebSocket-соединения или напрямую к датацентрам Telegram.
+[ English | [Русский](README-RU.md) ]
 
----
+TG WS Proxy is a local MTProto proxy for Telegram on Android. It sends
+Telegram traffic over WebSocket, either straight to Telegram's data centers
+or through Cloudflare, and on its own finds a way past the blocks of your
+provider, so photos, videos and voice messages load as usual. No root and no
+VPN slot needed.
 
-<img width="972" height="696" alt="MyCollages (5)" src="https://github.com/user-attachments/assets/7c9b9f2a-fc60-4aee-b93d-db950e24555c" />
+[![Release](https://img.shields.io/github/v/release/fucksynth/tg-ws-proxy-android?label=release)](https://github.com/fucksynth/tg-ws-proxy-android/releases/latest)
+![Android](https://img.shields.io/badge/Android-5.0%2B-3DDC84?logo=android&logoColor=white)
 
-## Что нового в этом форке
+This is a fork of [tg-ws-proxy-android](https://github.com/amurcanov/tg-ws-proxy-android)
+by amurcanov, which is a port of [tg-ws-proxy](https://github.com/Flowseal/tg-ws-proxy)
+by Flowseal.
 
-Форк [tg-ws-proxy-android](https://github.com/amurcanov/tg-ws-proxy-android) от amurcanov, который сам портирован с [tg-ws-proxy](https://github.com/Flowseal/tg-ws-proxy) от Flowseal. Спасибо обоим — без них ничего бы не было.
+<p align="center">
+  <img src="docs/screenshots/en/connection.png" width="200" alt="Launch">
+  <img src="docs/screenshots/en/settings.png" width="200" alt="Settings">
+  <img src="docs/screenshots/en/logs.png" width="200" alt="Event log">
+  <img src="docs/screenshots/en/info.png" width="200" alt="Info">
+</p>
 
-- **Свой Cloudflare Worker.** Можно указать адрес своего воркера (или несколько). Код воркера копируется прямо из приложения, инструкция там же. Воркер пускает только к серверам Telegram, так что чужие им не воспользуются.
-- **Обход блокировок Cloudflare.** Там, где Cloudflare режут по SNI, приложение само перебирает способы подключения: разрез ClientHello, дробление на TLS-записи, SNI в разном регистре, другие порты Cloudflare, «чистые» IP, HTTP. Рабочий способ запоминается, а если перестаёт работать — подбор начинается заново. Есть кнопка «Проверить все способы», которая показывает, что открывается в вашей сети. Root не нужен. Подробности — в [DPI.md](DPI.md).
-- **Новые настройки.** Всё разложено по группам «Маршрут», «Обход блокировок», «Локальный прокси», «Приложение»; у каждого пункта видно текущее значение, редактирование — в отдельных шторках с пояснениями. Английский и русский.
-- **Свой домен CF-прокси** теперь можно задать прямо в интерфейсе.
+## Download
 
-## Возможности Android-версии
+Get the APK from [Releases](https://github.com/fucksynth/tg-ws-proxy-android/releases/latest):
 
-- **Современный UI/UX:** приложение полностью адаптировано под актуальный Android-интерфейс на базе Material 3 и Jetpack Compose. Основные действия доступны быстро и без перегруженных экранов.
-- **Интеграция с Telegram:** кнопка **«Применить в Telegram»** автоматически передаёт прокси в совместимые клиенты через `tg://proxy` (AyuGram, Plus Messenger, NekoGram и другие).
-- **Фоновый режим:** используется `Foreground Service`, уведомление о работе сервиса и дополнительная логика удержания соединения, чтобы Android не выгружал прокси слишком агрессивно.
-- **Лог-вьюер:** встроенный просмотр событий в реальном времени помогает быстро понять, что происходит с подключением, маршрутом и пулом соединений.
-- **Темы и палитры:** поддерживаются Dynamic Colors на Android 12+, а также встроенные палитры для более старых устройств.
-- **Авто-обновления внутри приложения:** вручную проверять релизы больше не нужно — когда выйдет новая версия, приложение само покажет уведомление об обновлении.
-- **Раздел «Информация»:** внутри приложения есть расширенная справка по настройкам, особенностям CloudFlare, пулу WS-соединений и ручной конфигурации датацентров.
+- `arm64` for almost any phone from the last several years;
+- `universal` if you're not sure.
 
----
+Install it once by hand. After that the app checks GitHub for new versions
+itself, downloads the update and opens the system installer, so you only
+tap "Install". The check can be turned off in Settings → App.
 
-## Как это работает
+## Getting started
+
+1. Open the app and tap the round icon. A notification shows that the proxy
+   is running in the background.
+2. Tap "Apply in Telegram" and confirm the proxy in your Telegram client.
+   It works with the official app and with AyuGram, Plus Messenger, NekoGram
+   and the like.
+3. If photos or voice messages hang, set up your own Cloudflare Worker
+   (see [docs/dpi.md](docs/dpi.md)) and let the app pick a bypass method.
+
+## What's inside
+
+- **Your own Cloudflare Worker.** Enter the address of one worker or several.
+  The worker code is copied right from the app, and the instructions are
+  next to it. The worker only lets connections through to Telegram, so
+  nobody else can use it as an open proxy.
+- **Bypassing blocks.** Where the provider's DPI cuts Cloudflare, the app
+  tries ways to connect in turn: split ClientHello, TLS records, mixed-case
+  SNI, other Cloudflare ports, clean Cloudflare IPs, plain HTTP. What works
+  is remembered for this network and picked again when it stops working.
+  Details are in [docs/dpi.md](docs/dpi.md).
+- **Checks by volume.** Some providers let the handshake through and then
+  freeze the connection after the first 16–20 KB. So every method and the
+  worker itself are checked with real traffic, not just with a handshake.
+  "Check worker" and "Test all methods" in Settings show what works on your
+  network right now.
+- **Share logs.** One tap packs the full log, the results of all checks, the
+  settings (without the secret) and device info into a zip and opens the
+  usual "Share" menu: Google Drive, mail, any messenger.
+- **Updates from GitHub** right inside the app.
+- **Material 3.** Light and dark themes, Dynamic Colors on Android 12+ and
+  built-in palettes for older phones. English and Russian.
+
+## How it works
 
 ```text
-Telegram Android → Локальный MTProto (по умолчанию 127.0.0.1:1443) → TG WS Proxy → WSS (через CloudFlare или напрямую) → Telegram DC
+Telegram → local MTProto proxy (127.0.0.1:1443) → WebSocket over TLS → Telegram DC
+                                                   └ or via Cloudflare / your worker
 ```
 
-1. Приложение поднимает локальный MTProto-прокси средствами нативного движка на языке **Rust**.
-2. Перехватывает подключения Telegram через локальный порт и сгенерированный секретный ключ.
-3. Извлекает `DC ID` из исходного пакета и устанавливает защищённое WebSocket (`TLS`) соединение с нужным датацентром, при необходимости проксируя трафик через CloudFlare.
-4. Использует пул соединений, keepalive-механику и fallback-сценарии для более устойчивой работы в реальных сетевых условиях.
+The proxy core is written in Rust. It reads the DC number from the first
+packet, opens a WebSocket connection to that data center (directly or through
+Cloudflare) and keeps a pool of ready connections so chats open without
+delay.
 
-## Быстрый старт
+## Something doesn't work
 
-1. Скачайте актуальный `APK` со **[страницы релизов](https://github.com/fucksynth/tg-ws-proxy-android/releases)**.
-2. Установите приложение на ваш Android-смартфон.
-3. Откройте **TG WS Proxy Android**.
-4. Ознакомьтесь со справкой внутри приложения.
-5. Нажмите **«Запустить прокси»** — появится уведомление о работе в фоновом режиме.
-6. Нажмите **«Применить в Telegram»** — откроется Telegram-клиент, где останется только подтвердить подключение.
+Tap "Share logs" (in Info or in the Event log) and attach the zip to an
+[issue](https://github.com/fucksynth/tg-ws-proxy-android/issues). Write which
+provider you're on and what exactly hangs.
 
----
+## Support
 
-# 🎦 Видео гайд по установке и использованию
+If the app helps you, you can support development on
+[DonatePay](https://new.donatepay.ru/donate/fucksynth).
 
-<div align="center">
+## Building
 
-<img width="1376" height="768" alt="578516258-6b2df494-de8d-44a2-a281-389fc7551a7c" src="https://github.com/user-attachments/assets/ed1449d4-0a14-4b46-8f35-b787bdee3e32" />
+See [docs/building.md](docs/building.md).
 
-<br><br>
+## License
 
-[**Смотреть на YouTube**](https://youtu.be/RP4RwyEHpwc) | [**Смотреть в Telegram**](https://t.me/avencoreschat/506796)
+GPL-3.0, see [LICENSE](LICENSE). The original tg-ws-proxy by Flowseal is
+under the MIT license.
 
-</div>
+## Thanks
 
----
-
-
-* **Краши и проблемы с установкой:** если у вас возникают сбои, вылеты или ошибки при установке, пожалуйста, сохраняйте отчёты и ссылки на них. Также ознакомьтесь с блоком `NOTE` ниже и поднимайте полноценные `issue` с полезной технической информацией.
-
-
-> [!NOTE]
-> ### Отчёты об ошибках
-> Приложение адаптировано под мобильные сети, однако проблемы с фоновой работой всё ещё возможны из-за системных ограничений или сети.
->
-> Если у вас возникла проблема, сбой или вопрос, пожалуйста, нажмите кнопку **«Собрать отчёт»** внутри приложения и приложите полученные данные к вашему `issue`. Мелкие ошибки в логах при нормально работающем прокси можно игнорировать.
-
----
-
-## Лицензия
-
-Этот форк распространяется под лицензией **GPLv3**. Оригинальный код `tg-ws-proxy` от [Flowseal](https://github.com/Flowseal) доступен под лицензией **MIT**.
+- [amurcanov](https://github.com/amurcanov) for the Android app this fork is
+  based on
+- [Flowseal](https://github.com/Flowseal) for tg-ws-proxy and the worker
+- Everyone in the tg-ws-proxy discussions who tested bypass methods with
+  their own providers

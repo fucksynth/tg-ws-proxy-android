@@ -35,3 +35,5 @@ target/
 .DS_Store
 Thumbs.db
 out/
+desync-test.exe
+desync-test.pdb
