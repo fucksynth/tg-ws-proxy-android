@@ -201,6 +201,8 @@ pub struct RawWebSocket {
     /// Когда последний раз фрейм целиком ушёл в сокет.
     last_tx_ms: std::sync::atomic::AtomicU64,
     pongs: std::sync::atomic::AtomicU64,
+    /// В какой сети открыто (dpi::net_epoch).
+    net: u64,
 }
 
 static WS_EPOCH: once_cell::sync::Lazy<std::time::Instant> =
@@ -231,6 +233,11 @@ impl RawWebSocket {
 
     pub fn pong_count(&self) -> u64 {
         self.pongs.load(Ordering::Relaxed)
+    }
+
+    /// Открыто до смены сети (Wi-Fi ↔ мобильная).
+    pub fn is_stale(&self) -> bool {
+        self.net != crate::dpi::net_epoch()
     }
 
     pub fn is_closed(&self) -> bool {
@@ -717,6 +724,7 @@ async fn handshake_tls(
             last_rx_ms: std::sync::atomic::AtomicU64::new(epoch_ms()),
             last_tx_ms: std::sync::atomic::AtomicU64::new(epoch_ms()),
             pongs: std::sync::atomic::AtomicU64::new(0),
+            net: crate::dpi::net_epoch(),
         });
     }
     let location = headers.get("location").cloned().unwrap_or_default();
@@ -762,6 +770,7 @@ async fn handshake_plain(
             last_rx_ms: std::sync::atomic::AtomicU64::new(epoch_ms()),
             last_tx_ms: std::sync::atomic::AtomicU64::new(epoch_ms()),
             pongs: std::sync::atomic::AtomicU64::new(0),
+            net: crate::dpi::net_epoch(),
         });
     }
     let location = headers.get("location").cloned().unwrap_or_default();

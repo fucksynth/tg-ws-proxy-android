@@ -28,6 +28,8 @@ interface ProxyLibrary : Library {
     fun CheckWorker(domain: String): Pointer?
     fun DpiStrategies(): Pointer?
     fun DpiReset()
+    fun SetLanguage(en: Int)
+    fun SetNetwork(name: String, reconnected: Int)
 }
 
 object NativeProxy {
@@ -118,6 +120,21 @@ object NativeProxy {
 
     fun dpiReset() {
         ProxyLibrary.INSTANCE.DpiReset()
+    }
+
+    /** Язык журнала ядра и ответов проверок — как в приложении. */
+    fun applyLanguage(context: android.content.Context) {
+        val lang = context.getSharedPreferences("lang_prefs", android.content.Context.MODE_PRIVATE)
+            .getString("app_language", "ru")
+        ProxyLibrary.INSTANCE.SetLanguage(if (lang == "en") 1 else 0)
+    }
+
+    /**
+     * Сообщает ядру, в какой сети телефон: способы обхода помнятся отдельно
+     * для каждой. reconnected — подключение новое, старые соединения мертвы.
+     */
+    fun setNetwork(name: String, reconnected: Boolean) {
+        ProxyLibrary.INSTANCE.SetNetwork(name, if (reconnected) 1 else 0)
     }
 
     fun getStats(): String? {

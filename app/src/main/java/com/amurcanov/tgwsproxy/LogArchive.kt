@@ -140,16 +140,17 @@ object LogArchive {
         appendLine("Прокси запущен: ${ProxyService.isVerifiedRunning.value}")
     }
 
-    private fun ZipOutputStream.text(name: String, body: String) {
+    private fun ZipOutputStream.text(name: String, body: String, mask: LogMask) {
         putNextEntry(ZipEntry(name))
-        write(body.toByteArray(Charsets.UTF_8))
+        write(mask.mask(body).toByteArray(Charsets.UTF_8))
         closeEntry()
     }
 
-    private fun ZipOutputStream.file(name: String, f: File) {
+    /** Файл построчно: журнал бывает до 3 МБ. */
+    private fun ZipOutputStream.file(name: String, f: File, mask: LogMask) {
         if (!f.isFile) return
         putNextEntry(ZipEntry(name))
-        f.inputStream().use { it.copyTo(this) }
+        f.useLines { lines -> lines.forEach { write((mask.mask(it) + "\n").toByteArray(Charsets.UTF_8)) } }
         closeEntry()
     }
 
@@ -165,21 +166,23 @@ object LogArchive {
         val name = "tgwsproxy-logs-" +
             SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date()) + ".zip"
         val zip = File(dir, name)
+        // Без настроек не узнать, что прятать, — тогда архив лучше не собирать.
+        val mask = SettingsStore(ctx).logMask()
         val settings = runCatching { SettingsStore(ctx).dumpForLogs() }.getOrElse { "не удалось: $it" }
         val stats = runCatching { NativeProxy.getStats() }.getOrNull() ?: "нет"
         ZipOutputStream(FileOutputStream(zip)).use { z ->
-            z.text("device.txt", deviceInfo(ctx))
-            z.text("settings.txt", settings)
-            z.text("stats.json", stats)
-            z.file("app.1.log", File(logDir(ctx), "app.1.log"))
-            z.file("app.log", File(logDir(ctx), "app.log"))
+            z.text("device.txt", deviceInfo(ctx), mask)
+            z.text("settings.txt", settings, mask)
+            z.text("stats.json", stats, mask)
+            z.file("app.1.log", File(logDir(ctx), "app.1.log"), mask)
+            z.file("app.log", File(logDir(ctx), "app.log"), mask)
             // Свежий буфер целиком — на случай, если запись в файл не успела.
-            z.text("logcat-now.txt", run("logcat", "-d", "-v", "threadtime", "--pid", pid.toString()))
-            z.text("logcat-crash.txt", run("logcat", "-d", "-b", "crash", "-v", "threadtime"))
+            z.text("logcat-now.txt", run("logcat", "-d", "-v", "threadtime", "--pid", pid.toString()), mask)
+            z.text("logcat-crash.txt", run("logcat", "-d", "-b", "crash", "-v", "threadtime"), mask)
             // Что запомнил обход: способы, найденные IP Cloudflare.
             ctx.cacheDir.listFiles()
                 ?.filter { it.isFile && it.name.endsWith(".txt") && it.length() < 512 * 1024 }
-                ?.forEach { z.file("dpi/${it.name}", it) }
+                ?.forEach { z.file("dpi/${it.name}", it, mask) }
         }
         return zip
     }

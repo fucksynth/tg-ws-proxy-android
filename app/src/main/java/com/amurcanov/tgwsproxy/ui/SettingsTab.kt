@@ -183,6 +183,7 @@ fun SettingsTab(settingsStore: SettingsStore) {
             val json = withContext(Dispatchers.IO) {
                 try {
                     NativeProxy.setCfProxyCacheDir(context.cacheDir.absolutePath)
+                    com.amurcanov.tgwsproxy.NetworkWatch.apply(context)
                     NativeProxy.setDpiConfig(dpiMode, dpiFixed, cleanIps)
                     NativeProxy.checkWorker(worker)
                 } catch (t: Throwable) {
@@ -213,6 +214,7 @@ fun SettingsTab(settingsStore: SettingsStore) {
             val json = withContext(Dispatchers.IO) {
                 try {
                     NativeProxy.setCfProxyCacheDir(context.cacheDir.absolutePath)
+                    com.amurcanov.tgwsproxy.NetworkWatch.apply(context)
                     NativeProxy.setDpiConfig(dpiMode, dpiFixed, cleanIps)
                     NativeProxy.dpiProbe(target, isWorker)
                 } catch (t: Throwable) {

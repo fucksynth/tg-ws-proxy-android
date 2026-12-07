@@ -1,3 +1,4 @@
+use crate::tr;
 use once_cell::sync::Lazy;
 use parking_lot::RwLock;
 use std::collections::HashMap;
@@ -384,8 +385,8 @@ impl Stats {
         )
     }
 
-    pub fn summary_ru(&self) -> String {
-        let mut parts = vec![format!("акт:{}", self.connections_active.load(Ordering::Relaxed))];
+    pub fn summary_line(&self) -> String {
+        let mut parts = vec![tr!("акт:{}" => "active:{}", self.connections_active.load(Ordering::Relaxed))];
         let ws = self.connections_ws.load(Ordering::Relaxed);
         if ws > 0 {
             parts.push(format!("ws:{}", ws));
@@ -400,7 +401,7 @@ impl Stats {
         }
         let err = self.ws_errors.load(Ordering::Relaxed);
         if err > 0 {
-            parts.push(format!("ош:{}", err));
+            parts.push(tr!("ош:{}" => "err:{}", err));
         }
         parts.push(format!(
             "↑{} ↓{}",
@@ -567,14 +568,41 @@ pub fn log_debug(msg: &str) {
     }
 }
 
+/// Язык журнала и ответов проверок: false — русский, true — английский.
+pub static LANG_EN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn lang_en() -> bool {
+    LANG_EN.load(Ordering::Relaxed)
+}
+
+/// tr!("по-русски {}" => "in English {}", x) — строка на языке приложения.
 #[macro_export]
-macro_rules! linfo  { ($($a:tt)*) => { $crate::config::log_info(&format!($($a)*)) }; }
+macro_rules! tr {
+    ($ru:literal => $en:literal $($a:tt)*) => {
+        if $crate::config::lang_en() { format!($en $($a)*) } else { format!($ru $($a)*) }
+    };
+}
+
 #[macro_export]
-macro_rules! lwarn  { ($($a:tt)*) => { $crate::config::log_warn(&format!($($a)*)) }; }
+macro_rules! linfo  {
+    ($ru:literal => $($a:tt)*) => { $crate::config::log_info(&$crate::tr!($ru => $($a)*)) };
+    ($($a:tt)*) => { $crate::config::log_info(&format!($($a)*)) };
+}
 #[macro_export]
-macro_rules! lerror { ($($a:tt)*) => { $crate::config::log_error(&format!($($a)*)) }; }
+macro_rules! lwarn  {
+    ($ru:literal => $($a:tt)*) => { $crate::config::log_warn(&$crate::tr!($ru => $($a)*)) };
+    ($($a:tt)*) => { $crate::config::log_warn(&format!($($a)*)) };
+}
 #[macro_export]
-macro_rules! ldebug { ($($a:tt)*) => { $crate::config::log_debug(&format!($($a)*)) }; }
+macro_rules! lerror {
+    ($ru:literal => $($a:tt)*) => { $crate::config::log_error(&$crate::tr!($ru => $($a)*)) };
+    ($($a:tt)*) => { $crate::config::log_error(&format!($($a)*)) };
+}
+#[macro_export]
+macro_rules! ldebug {
+    ($ru:literal => $($a:tt)*) => { $crate::config::log_debug(&$crate::tr!($ru => $($a)*)) };
+    ($($a:tt)*) => { $crate::config::log_debug(&format!($($a)*)) };
+}
 
 pub fn init_logging(verbose: bool) {
     LOG_VERBOSE.store(verbose, Ordering::Relaxed);

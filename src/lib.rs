@@ -27,6 +27,7 @@ struct ProxyState {
     pools: Arc<ProxyPools>,
     handle: tokio::task::JoinHandle<()>,
     cancel_tasks: CancellationToken,
+    dc_map: HashMap<i32, String>,
 }
 
 static STATE: OnceCell<Mutex<Option<ProxyState>>> = OnceCell::new();
@@ -144,6 +145,7 @@ pub unsafe extern "C" fn StartProxy(
         pools,
         handle,
         cancel_tasks,
+        dc_map: dc_opt_map,
     });
 
     0
@@ -367,6 +369,29 @@ pub unsafe extern "C" fn CheckWorker(c_domain: *const c_char) -> *mut c_char {
 #[unsafe(no_mangle)]
 pub extern "C" fn DpiStrategies() -> *mut c_char {
     CString::new(dpi::strategies_json()).unwrap_or_default().into_raw()
+}
+
+/// Язык журнала и ответов проверок: 0 — русский, 1 — английский.
+#[unsafe(no_mangle)]
+pub extern "C" fn SetLanguage(en: c_int) {
+    LANG_EN.store(en != 0, Ordering::Relaxed);
+}
+
+/// Телефон в сети `c_name` (wifi / mobile / vpn / other). reconnected != 0 —
+/// подключение новое, даже если тип сети прежний.
+/// # Safety
+/// `c_name` — валидная C-строка.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn SetNetwork(c_name: *const c_char, reconnected: c_int) {
+    let name = cstr_to_string(c_name);
+    let guard = state_cell().lock();
+    if !dpi::set_network(&name, reconnected != 0) {
+        return;
+    }
+    if let Some(st) = guard.as_ref() {
+        let (pools, map) = (st.pools.clone(), st.dc_map.clone());
+        runtime().spawn(async move { pools.network_changed(&map).await });
+    }
 }
 
 #[unsafe(no_mangle)]

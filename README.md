@@ -54,7 +54,8 @@ tap "Install". The check can be turned off in Settings → App.
 - **Bypassing blocks.** Where the provider's DPI cuts Cloudflare, the app
   tries ways to connect in turn: split ClientHello, TLS records, mixed-case
   SNI, other Cloudflare ports, clean Cloudflare IPs, plain HTTP. What works
-  is remembered for this network and picked again when it stops working.
+  is remembered separately for Wi-Fi, mobile data and VPN, and picked again
+  when it stops working.
   Details are in [docs/dpi.md](docs/dpi.md).
 - **Checks by volume.** Some providers let the handshake through and then
   freeze the connection after the first 16–20 KB. So every method and the
@@ -62,7 +63,8 @@ tap "Install". The check can be turned off in Settings → App.
   "Check worker" and "Test all methods" in Settings show what works on your
   network right now.
 - **Share logs.** One tap packs the full log, the results of all checks, the
-  settings (without the secret) and device info into a zip and opens the
+  settings and device info (worker addresses, your own domain and the secret
+  are hidden) into a zip and opens the
   usual "Share" menu: Google Drive, mail, any messenger.
 - **Updates from GitHub** right inside the app.
 - **Material 3.** Light and dark themes, Dynamic Colors on Android 12+ and

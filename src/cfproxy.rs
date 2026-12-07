@@ -240,13 +240,13 @@ fn save_cfproxy_domains_to_cache(domains: &[String]) {
     }
     if let Some(parent) = path.parent() {
         if let Err(e) = std::fs::create_dir_all(parent) {
-            ldebug!(" CF: кеш создать не удалось: {}", e);
+            ldebug!(" CF: кеш создать не удалось: {}" => " CF: can't create the cache: {}", e);
             return;
         }
     }
     let data = domains.join("\n");
     if let Err(e) = std::fs::write(&path, data) {
-        ldebug!(" CF: кеш сохранить не удалось: {}", e);
+        ldebug!(" CF: кеш сохранить не удалось: {}" => " CF: can't save the cache: {}", e);
     }
 }
 
@@ -290,7 +290,7 @@ pub fn init_cfproxy_domains() {
         cfg.domains = merge_cfproxy_domains(&[cached, defaults]);
         crate::balancer::BALANCER.write().update_domains_list(&cfg.domains);
         drop(cfg);
-        linfo!(" CF: кеш доменов загружен ({} шт.)", n);
+        linfo!(" CF: кеш доменов загружен ({} шт.)" => " CF: domain cache loaded ({})", n);
     } else {
         cfg.domains = defaults;
         crate::balancer::BALANCER.write().update_domains_list(&cfg.domains);
@@ -302,7 +302,7 @@ pub fn start_cfproxy_refresh() {
     // обновить сразу (до 3 попыток), затем раз в час фоновым таском.
     // На мобиле уважаем свежесть дискового кеша для первой попытки.
     if !should_refresh_cfproxy_domains() {
-        ldebug!(" CF: кеш свежий, откладываю обновление списка на час");
+        ldebug!(" CF: кеш свежий, откладываю обновление списка на час" => " CF: the cache is fresh, next list update in an hour");
     }
     tokio::spawn(async move {
         if should_refresh_cfproxy_domains() {
@@ -313,7 +313,7 @@ pub fn start_cfproxy_refresh() {
                 tokio::time::sleep(Duration::from_secs(10)).await;
             }
             if CFPROXY.read().domains.is_empty() {
-                ldebug!(" CF: обновить список доменов не удалось, остаюсь на кеше/встроенном списке");
+                ldebug!(" CF: обновить список доменов не удалось, остаюсь на кеше/встроенном списке" => " CF: can't update the domain list, keeping the cached/built-in one");
             }
         }
         loop {
@@ -354,18 +354,18 @@ pub async fn try_refresh_cfproxy_domains() -> bool {
     {
         Ok(r) => r,
         Err(e) => {
-            ldebug!(" CF: GitHub недоступен: {}", e);
+            ldebug!(" CF: GitHub недоступен: {}" => " CF: GitHub is unreachable: {}", e);
             return false;
         }
     };
     if resp.status().as_u16() != 200 {
-        ldebug!(" CF: GitHub вернул {}", resp.status().as_u16());
+        ldebug!(" CF: GitHub вернул {}" => " CF: GitHub answered {}", resp.status().as_u16());
         return false;
     }
     let body = match resp.text().await {
         Ok(b) => b,
         Err(e) => {
-            ldebug!(" CF: список доменов прочитать не удалось: {}", e);
+            ldebug!(" CF: список доменов прочитать не удалось: {}" => " CF: can't read the domain list: {}", e);
             return false;
         }
     };
@@ -394,19 +394,19 @@ pub async fn try_refresh_cfproxy_domains() -> bool {
         }
         crate::balancer::BALANCER.write().update_domains_list(&merged);
         save_cfproxy_domains_to_cache(&merged);
-        linfo!(" CF: список доменов обновлен ({} шт.)", pool.len());
+        linfo!(" CF: список доменов обновлен ({} шт.)" => " CF: domain list updated ({})", pool.len());
         return true;
     }
 
     if !fetched_raw.is_empty() {
         lwarn!(
-            " CF: игнорирую список доменов (total={}, valid={}, need>={}); остаюсь на текущем пуле",
+            " CF: игнорирую список доменов (total={}, valid={}, need>={}); остаюсь на текущем пуле" => " CF: ignoring the domain list (total={}, valid={}, need>={}); keeping the current pool",
             fetched_raw.len(),
             pool.len(),
             CFPROXY_MIN_VALID_DOMAINS
         );
     } else {
-        ldebug!(" CF: обновить список доменов не удалось (пустой ответ), остаюсь на кеше/встроенном списке");
+        ldebug!(" CF: обновить список доменов не удалось (пустой ответ), остаюсь на кеше/встроенном списке" => " CF: can't update the domain list (empty answer), keeping the cached/built-in one");
     }
     false
 }

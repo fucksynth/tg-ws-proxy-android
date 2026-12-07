@@ -28,6 +28,7 @@ class ProxyService : Service() {
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var statsJob: Job? = null
+    private var networkWatch: NetworkWatch? = null
     private var restartJob: Job? = null
     private var lastNotificationContent: String = ""
     private var lastNotificationAtMs: Long = 0L
@@ -85,6 +86,7 @@ class ProxyService : Service() {
         LogArchive.start(this)
         createNotificationChannel()
         startUpdateWatch()
+        networkWatch = NetworkWatch(this, serviceScope).also { it.start() }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -192,7 +194,9 @@ class ProxyService : Service() {
 
             try {
                 NativeProxy.setPoolSize(poolSize)
+                NativeProxy.applyLanguage(this)
                 NativeProxy.setCfProxyCacheDir(cacheDir.absolutePath)
+                NetworkWatch.apply(this)
                 NativeProxy.setCfProxyConfig(cfEnabled, cfPriority, cfDomain)
                 // Свои Worker'ы и обход DPI — читаем из настроек напрямую,
                 // чтобы работало и при перезапуске сервиса системой.
@@ -578,6 +582,8 @@ class ProxyService : Service() {
     }
 
     override fun onDestroy() {
+        networkWatch?.stop()
+        networkWatch = null
         restartJob?.cancel()
         restartJob = null
         statsJob?.cancel()

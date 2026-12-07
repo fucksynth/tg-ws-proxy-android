@@ -18,6 +18,13 @@ private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(na
 
 class SettingsStore(private val context: Context) {
     /** Все настройки текстом для архива логов; ключ прокси скрыт. */
+    /** Что спрятать в архиве логов. */
+    suspend fun logMask(): LogMask = LogMask(
+        workers = LogMask.hosts(cfWorkerDomains.first()),
+        domains = LogMask.hosts(customCfDomain.first()),
+        secrets = listOf(secretKey.first()).filter { it.length >= 8 }
+    )
+
     suspend fun dumpForLogs(): String {
         val prefs = context.dataStore.data.first().asMap()
         return prefs.entries.sortedBy { it.key.name }.joinToString("\n") { (k, v) ->

@@ -117,7 +117,7 @@ fun AppUpdateDialog(
                             modifier = Modifier.fillMaxWidth()
                         )
                         Text(
-                            text = "${d.done / 1024 / 1024} / ${d.total / 1024 / 1024} МБ",
+                            text = stringResource(R.string.upd_progress, (d.done / 1024 / 1024).toInt(), (d.total / 1024 / 1024).toInt()),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

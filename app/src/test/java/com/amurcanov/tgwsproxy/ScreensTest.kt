@@ -53,23 +53,24 @@ class ScreensTest {
     }
 
 
-    private fun sampleLogs() {
+    private fun sampleLogs(en: Boolean) {
+        fun t(ru: String, enText: String) = if (en) enText else ru
+        val host = "my-worker.example.workers.dev"
+        val method = t("«TLS-записи, разрез внутри второй + пауза»", "\"TLS records, cut inside the second + pause\"")
         val lines = listOf(
-            4 to "TG WS Proxy запущен",
-            4 to "Адрес: 127.0.0.1:1443",
+            4 to t("TG WS Proxy запущен", "TG WS Proxy started"),
+            4 to t("Адрес: 127.0.0.1:1443", "Address: 127.0.0.1:1443"),
+            4 to t("DPI: сеть — wifi, запомнено способов: 1", "DPI: network - wifi, methods remembered: 1"),
             4 to "CF worker pool warmup started for 5 DC(s)",
-            4 to "DPI: подбираю способ для my-worker.example.workers.dev (19 вариантов)",
-            3 to "DPI:   ok «tlsrec-spill» — 96 КБ прошло (412 мс)",
-            5 to "DPI:   fail «direct» — данные замерли на 16 КБ",
-            4 to "DPI: для my-worker.example.workers.dev работает «tlsrec-spill» (412 мс)",
-            4 to "DC2 подключен через CF",
-            4 to "DC4 подключен через CF",
-            4 to "[c12] DC2 -> pool hit via CF",
-            4 to "[c13] DC4media -> pool hit via CF",
-            4 to "[c14] DC5 -> pool hit via CF",
+            5 to t("DPI: «Без обхода» для $host — данные замирают (16 КБ из 96), подбираю другой способ",
+                "DPI: \"No tricks\" for $host - data freezes (16 KB of 96), picking another method"),
+            4 to t("DPI: для $host выбран $method — данные проходят (412 мс)",
+                "DPI: $host now uses $method - data gets through (412 ms)"),
+            4 to t("DC2 подключен через CF", "DC2 connected via CF"),
+            4 to t("DC4 подключен через CF", "DC4 connected via CF"),
         )
         LogManager.logs.value = lines.mapIndexed { i, (pr, msg) ->
-            LogEntry(key = "s$i", message = msg, count = if (i >= 9) 3 + i else 1, isError = false, priority = pr, isEssential = true)
+            LogEntry(key = "s$i", message = msg, count = if (i >= 6) i else 1, isError = false, priority = pr, isEssential = true)
         }
     }
 
@@ -77,12 +78,12 @@ class ScreensTest {
     @Test @Config(qualifiers = "ru-w393dp-h852dp-xxhdpi") fun ruConnectionDark() = shot("ru/connection-dark", true) { ConnectionTab(SettingsStore(LocalContext.current)) }
     @Test @Config(qualifiers = "ru-w393dp-h852dp-xxhdpi") fun ruSettings() = shot("ru/settings", false) { SettingsTab(SettingsStore(LocalContext.current)) }
     @Test @Config(qualifiers = "ru-w393dp-h852dp-xxhdpi") fun ruInfo() = shot("ru/info", false) { InfoTab(SettingsStore(LocalContext.current)) }
-    @Test @Config(qualifiers = "ru-w393dp-h852dp-xxhdpi") fun ruLogs() { sampleLogs(); shot("ru/logs", false) { LogsTab(SettingsStore(LocalContext.current)) } }
+    @Test @Config(qualifiers = "ru-w393dp-h852dp-xxhdpi") fun ruLogs() { sampleLogs(false); shot("ru/logs", false) { LogsTab(SettingsStore(LocalContext.current)) } }
     @Test @Config(qualifiers = "en-w393dp-h852dp-xxhdpi") fun enConnection() = shot("en/connection", false) { ConnectionTab(SettingsStore(LocalContext.current)) }
     @Test @Config(qualifiers = "en-w393dp-h852dp-xxhdpi") fun enConnectionDark() = shot("en/connection-dark", true) { ConnectionTab(SettingsStore(LocalContext.current)) }
     @Test @Config(qualifiers = "en-w393dp-h852dp-xxhdpi") fun enSettings() = shot("en/settings", false) { SettingsTab(SettingsStore(LocalContext.current)) }
     @Test @Config(qualifiers = "en-w393dp-h852dp-xxhdpi") fun enInfo() = shot("en/info", false) { InfoTab(SettingsStore(LocalContext.current)) }
-    @Test @Config(qualifiers = "en-w393dp-h852dp-xxhdpi") fun enLogs() { sampleLogs(); shot("en/logs", false) { LogsTab(SettingsStore(LocalContext.current)) } }
+    @Test @Config(qualifiers = "en-w393dp-h852dp-xxhdpi") fun enLogs() { sampleLogs(true); shot("en/logs", false) { LogsTab(SettingsStore(LocalContext.current)) } }
 
     @Composable
     private fun AppIcon(shape: Shape, size: Int = 108) {

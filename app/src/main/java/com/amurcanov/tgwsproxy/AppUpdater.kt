@@ -76,7 +76,7 @@ object AppUpdater {
         return chosen.optString("browser_download_url") to chosen.optLong("size")
     }
 
-    private fun download(url: String, dest: File, expected: Long) {
+    private fun download(context: Context, url: String, dest: File, expected: Long) {
         var c: HttpURLConnection? = null
         try {
             c = URL(url).openConnection() as HttpURLConnection
@@ -84,7 +84,7 @@ object AppUpdater {
             c.setRequestProperty("User-Agent", "TGWSProxyAndroid/${BuildConfig.VERSION_NAME}")
             c.connectTimeout = 15_000
             c.readTimeout = 30_000
-            if (c.responseCode !in 200..299) throw IOException("сервер ответил ${c.responseCode}")
+            if (c.responseCode !in 200..299) throw IOException(context.getString(R.string.upd_err_server, c.responseCode))
             val total = c.contentLengthLong.takeIf { it > 0 } ?: expected
             var done = 0L
             var last = 0L
@@ -103,7 +103,7 @@ object AppUpdater {
                     }
                 }
             }
-            if (total > 0 && done < total) throw IOException("скачалось не до конца")
+            if (total > 0 && done < total) throw IOException(context.getString(R.string.upd_err_partial))
         } finally {
             c?.disconnect()
         }
@@ -119,24 +119,24 @@ object AppUpdater {
             val json = httpText("https://api.github.com/repos/$REPO/releases/tags/$tag")
                 ?: httpText("https://api.github.com/repos/$REPO/releases/tags/${tag.removePrefix("v")}")
                 ?: httpText("https://api.github.com/repos/$REPO/releases/latest")
-                ?: throw IOException("GitHub не ответил")
+                ?: throw IOException(context.getString(R.string.upd_err_github))
             val (url, size) = pickAsset(JSONObject(json).optJSONArray("assets") ?: JSONArray())
-                ?: throw IOException("в релизе нет APK")
+                ?: throw IOException(context.getString(R.string.upd_err_no_apk))
             val dir = File(ctx.cacheDir, "update").apply {
                 mkdirs()
                 listFiles()?.forEach { it.delete() }
             }
             val file = File(dir, "tgwsproxy-$tag.apk")
-            Log.i(TAG, "Обновление: качаю $tag (${size / 1024} КБ)")
-            download(url, file, size)
+            Log.i(TAG, "Update: downloading $tag (${size / 1024} KB)")
+            download(context, url, file, size)
             val info = ctx.packageManager.getPackageArchiveInfo(file.path, 0)
-                ?: throw IOException("файл повреждён")
-            if (info.packageName != ctx.packageName) throw IOException("это не то приложение")
+                ?: throw IOException(context.getString(R.string.upd_err_broken))
+            if (info.packageName != ctx.packageName) throw IOException(context.getString(R.string.upd_err_package))
             readyFile = file
-            Log.i(TAG, "Обновление: $tag скачано, открываю установщик")
+            Log.i(TAG, "Update: $tag downloaded, opening the installer")
             withContext(Dispatchers.Main) { install(ctx) }
         } catch (e: Exception) {
-            Log.w(TAG, "[WARN] Обновление не удалось: ${e.message}")
+            Log.w(TAG, "[WARN] Update failed: ${e.message}")
             _state.value = State.Failed(e.message ?: e.toString())
         }
     }
@@ -144,7 +144,7 @@ object AppUpdater {
     /** Открывает установщик для скачанного файла (или просит разрешение). */
     fun install(context: Context) {
         val file = readyFile ?: run {
-            _state.value = State.Failed("файл обновления не найден")
+            _state.value = State.Failed(context.getString(R.string.upd_err_no_file))
             return
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
@@ -165,6 +165,6 @@ object AppUpdater {
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
         _state.value = State.Installing
         runCatching { context.startActivity(intent) }
-            .onFailure { _state.value = State.Failed("не открылся установщик: ${it.message}") }
+            .onFailure { _state.value = State.Failed(context.getString(R.string.upd_err_installer, it.message ?: "")) }
     }
 }

@@ -17,7 +17,7 @@ The free plan gives 100,000 requests a day. When the limit runs out (the worker 
 
 This works for your own workers and for CF proxy domains. Modes:
 
-- **Auto** (default). Methods are tried three at a time. The first one that works is remembered for the domain and kept between launches. If it stops working (another network, new rules at the provider), the search starts again.
+- **Auto** (default). Methods are tried three at a time. The first one that works is remembered for the domain and kept between launches, separately for Wi-Fi, mobile data and VPN. When the phone switches networks, the app reconnects with the method remembered for the new one (Android 7.0+; on older versions the network is detected when the proxy starts). If a method stops working (another Wi-Fi, new rules at the provider), the search starts again.
 - **Manual**. The chosen method is always used.
 - **Off**. Connect the same way as the original.
 

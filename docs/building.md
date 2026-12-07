@@ -49,8 +49,8 @@ The APKs go to `app/release`. Flavors: `universal` (Android 5.0+), `arm64`
 
 ## Signing
 
-Without a key, release builds are signed with the debug key. To use your
-own, add to `local.properties`:
+Without a key, release builds come out unsigned and Android won't install
+them. To sign them, add to `local.properties`:
 
 ```properties
 KEYSTORE_FILE=../release.keystore

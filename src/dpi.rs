@@ -16,14 +16,14 @@
 
 use crate::config::*;
 use crate::ws::{ws_connect_custom, ConnectOpts, RawWebSocket, WsError};
-use crate::{ldebug, linfo, lwarn};
+use crate::{ldebug, linfo, lwarn, tr};
 use once_cell::sync::Lazy;
 use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -181,6 +181,37 @@ pub struct Strategy {
 }
 
 
+impl Strategy {
+    /// Название способа на языке приложения.
+    pub fn name(&self) -> &'static str {
+        if !lang_en() {
+            return self.title;
+        }
+        match self.id {
+            "http" => "HTTP 80, like the original",
+            "direct" => "No tricks",
+            "tlsrec-spill" => "TLS records, cut inside the second + pause",
+            "split-sni" => "TCP split at SNI",
+            "tlsrec" => "TLS records at SNI",
+            "tlsrec-split" => "TLS records + TCP split",
+            "split-1" => "TCP split after 1 byte",
+            "tlsrec-1" => "1-byte TLS record + split",
+            "multi" => "Fine-grained SNI slicing",
+            "sni-case" => "Mixed-case SNI + split",
+            "port-8443" => "Port 8443 + split",
+            "port-2053" => "Port 2053 + split",
+            "port-2083" => "Port 2083 + split",
+            "port-2096" => "Port 2096 + split",
+            "clean-ip" => "Clean Cloudflare IP + split",
+            "clean-ip-8443" => "Clean IP, port 8443 + split",
+            "http-80" => "HTTP 80, split Host",
+            "http-8080" => "HTTP 8080, split Host",
+            "http-8880" => "HTTP 8880, clean IP",
+            _ => self.title,
+        }
+    }
+}
+
 const fn tls(id: &'static str, title: &'static str, port: u16, desync: Desync, sni: SniMode, ip: IpMode) -> Strategy {
     Strategy { id, title, secure: true, port, desync, sni, ip, host_trick: false }
 }
@@ -286,7 +317,57 @@ static WINNERS: Lazy<RwLock<HashMap<String, usize>>> = Lazy::new(|| RwLock::new(
 static PROBE_LOCKS: Lazy<parking_lot::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
     Lazy::new(|| parking_lot::Mutex::new(HashMap::new()));
 // v2: старые файлы могли запомнить TLS-способ, с которым не грузятся медиа.
-const WINNERS_FILE: &str = "dpi-strategies-v2.txt";
+const WINNERS_FILE: &str = "dpi-strategies-v2";
+
+// Способ и чистые IP помним отдельно для каждой сети: у домашнего Wi-Fi и
+// мобильного оператора фильтры разные.
+static NETWORK: Lazy<RwLock<String>> = Lazy::new(|| RwLock::new(String::new()));
+/// Растёт при каждой смене сети. Проверка, начатая в прошлой сети, не должна
+/// записать свой результат в новую.
+static NET_EPOCH: AtomicU64 = AtomicU64::new(0);
+static NET_LOCK: parking_lot::Mutex<()> = parking_lot::const_mutex(());
+
+pub fn net_epoch() -> u64 {
+    NET_EPOCH.load(Ordering::SeqCst)
+}
+
+/// Блокировка на запись результатов; None — сеть с тех пор сменилась.
+fn same_network(epoch: u64) -> Option<parking_lot::MutexGuard<'static, ()>> {
+    let g = NET_LOCK.lock();
+    (net_epoch() == epoch).then_some(g)
+}
+
+fn memory_path(base: &str) -> Option<std::path::PathBuf> {
+    let dir = CFPROXY.read().cache_dir.clone();
+    if dir.is_empty() {
+        return None;
+    }
+    let net = NETWORK.read().clone();
+    let name = if net.is_empty() { format!("{}.txt", base) } else { format!("{}-{}.txt", base, net) };
+    Some(std::path::Path::new(&dir).join(name))
+}
+
+/// Телефон перешёл в другую сеть (`name`: wifi, mobile, vpn, other).
+/// `reconnected` — сеть новая, даже если тип прежний. true — память сменилась.
+pub fn set_network(name: &str, reconnected: bool) -> bool {
+    let name: String = name.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    let _g = NET_LOCK.lock();
+    if *NETWORK.read() == name && !reconnected {
+        return false;
+    }
+    *NETWORK.write() = name.clone();
+    NET_EPOCH.fetch_add(1, Ordering::SeqCst);
+    GOOD_IPS_HTTP.write().clear();
+    GOOD_IPS_TLS.write().clear();
+    STALLED.write().clear();
+    *LAST_VERIFY.lock() = None;
+    reset_scan_state();
+    load_winners();
+    preload_good_ips();
+    linfo!("DPI: сеть — {}, запомнено способов: {}" => "DPI: network - {}, methods remembered: {}",
+        name, WINNERS.read().len());
+    true
+}
 
 /// kws2.example.com и kws4.example.com — один и тот же путь через DPI.
 fn cache_key(domain: &str) -> String {
@@ -302,14 +383,12 @@ fn cache_key(domain: &str) -> String {
 }
 
 fn winners_path() -> Option<std::path::PathBuf> {
-    let dir = CFPROXY.read().cache_dir.clone();
-    if dir.is_empty() {
-        return None;
-    }
-    Some(std::path::Path::new(&dir).join(WINNERS_FILE))
+    memory_path(WINNERS_FILE)
 }
 
 pub fn load_winners() {
+    WINNERS.write().clear();
+    GOOD_CLEAN_IP.write().clear();
     let Some(p) = winners_path() else { return };
     let Ok(text) = std::fs::read_to_string(p) else { return };
     let mut w = WINNERS.write();
@@ -338,13 +417,23 @@ fn save_winners() {
     let _ = std::fs::write(p, s);
 }
 
+/// Забыть способы и IP для всех сетей.
 pub fn clear_winners() {
-    clear_good_ips();
+    let _g = NET_LOCK.lock();
     reset_scan_state();
+    GOOD_IPS_HTTP.write().clear();
+    GOOD_IPS_TLS.write().clear();
     WINNERS.write().clear();
     GOOD_CLEAN_IP.write().clear();
-    if let Some(p) = winners_path() {
-        let _ = std::fs::remove_file(p);
+    let dir = CFPROXY.read().cache_dir.clone();
+    if dir.is_empty() {
+        return;
+    }
+    for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = f.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".txt") && (name.starts_with(WINNERS_FILE) || name.starts_with(GOOD_IPS_FILE)) {
+            let _ = std::fs::remove_file(f.path());
+        }
     }
 }
 
@@ -487,6 +576,7 @@ pub async fn connect(
     }
 
     let key = cache_key(domain);
+    let epoch = net_epoch();
 
     // 1. Запомненный способ.
     let cached = WINNERS.read().get(&key).copied();
@@ -494,15 +584,17 @@ pub async fn connect(
         let (_, r, ip) = run_strategy(i, dial.into(), domain.into(), path.into(), timeout_d).await;
         match r {
             Ok(ws) => {
-                if let Some(ip) = ip {
+                if let (Some(ip), Some(_g)) = (ip, same_network(epoch)) {
                     *GOOD_CLEAN_IP.write() = ip;
                 }
                 return Ok(ws);
             }
             Err(e) if matches!(e, WsError::Handshake(_)) => return Err(e),
+            // Сеть сменилась посреди попытки — способ тут ни при чём.
+            Err(e) if net_epoch() != epoch => return Err(e),
             Err(e) => {
-                lwarn!("DPI: способ «{}» для {} перестал работать ({}), перебираю заново",
-                    STRATEGIES[i].title, key, e.compact());
+                lwarn!("DPI: способ «{}» для {} перестал работать ({}), перебираю заново" => "DPI: method \"{}\" for {} stopped working ({}), searching again",
+                    STRATEGIES[i].name(), key, e.compact());
                 let mut w = WINNERS.write();
                 if w.get(&key) == Some(&i) {
                     w.remove(&key);
@@ -538,7 +630,7 @@ pub async fn connect(
     // Общий лимит перебора: новые попытки после него не запускаем.
     let budget = Instant::now() + Duration::from_secs(15);
     let started = Instant::now();
-    linfo!("DPI: подбираю способ для {} ({} вариантов)", key, order.len());
+    linfo!("DPI: подбираю способ для {} ({} вариантов)" => "DPI: picking a method for {} ({} options)", key, order.len());
 
     let mut set = tokio::task::JoinSet::new();
     let mut next = 0usize;
@@ -563,17 +655,19 @@ pub async fn connect(
         match r {
             Ok(ws) => {
                 set.abort_all();
-                WINNERS.write().insert(key.clone(), idx);
-                if let Some(ip) = ip {
-                    *GOOD_CLEAN_IP.write() = ip;
+                if let Some(_g) = same_network(epoch) {
+                    WINNERS.write().insert(key.clone(), idx);
+                    if let Some(ip) = ip {
+                        *GOOD_CLEAN_IP.write() = ip;
+                    }
+                    save_winners();
                 }
-                save_winners();
-                linfo!("DPI: для {} работает «{}» ({} мс)", key, STRATEGIES[idx].title,
+                linfo!("DPI: для {} работает «{}» ({} мс)" => "DPI: {} works with \"{}\" ({} ms)", key, STRATEGIES[idx].name(),
                     started.elapsed().as_millis());
                 return Ok(ws);
             }
             Err(e) => {
-                ldebug!("DPI: {} — «{}» не прошёл: {}", key, STRATEGIES[idx].title, e.compact());
+                ldebug!("DPI: {} — «{}» не прошёл: {}" => "DPI: {} - \"{}\" failed: {}", key, STRATEGIES[idx].name(), e.compact());
                 if is_server_answer(&e) && server_err.is_none() {
                     server_err = Some(e);
                 } else {
@@ -582,7 +676,7 @@ pub async fn connect(
             }
         }
     }
-    lwarn!("DPI: для {} ни один способ не сработал", key);
+    lwarn!("DPI: для {} ни один способ не сработал" => "DPI: no method worked for {}", key);
     Err(server_err.or(last_err).unwrap_or(WsError::Other("all DPI strategies failed".into())))
 }
 
@@ -740,10 +834,10 @@ async fn volume_inner(ws: &RawWebSocket, rx: &mut tokio::sync::mpsc::Receiver<Ve
     let mut down = 0usize;
     match tg_answer(rx, &mut buf, TG_WAIT).await {
         Some(TgReply::Ok) => down += 106,
-        Some(TgReply::Error(c)) => return Vol::NoTelegram(format!("Telegram ответил ошибкой {}", c)),
-        Some(TgReply::Other) => return Vol::NoTelegram("ответ не похож на Telegram".into()),
-        None if ws.is_closed() => return Vol::NoTelegram("воркер закрыл соединение".into()),
-        None => return Vol::NoTelegram("Telegram не ответил".into()),
+        Some(TgReply::Error(c)) => return Vol::NoTelegram(tr!("Telegram ответил ошибкой {}" => "Telegram answered with error {}", c)),
+        Some(TgReply::Other) => return Vol::NoTelegram(tr!("ответ не похож на Telegram" => "the answer doesn't look like Telegram")),
+        None if ws.is_closed() => return Vol::NoTelegram(tr!("воркер закрыл соединение" => "the worker closed the connection")),
+        None => return Vol::NoTelegram(tr!("Telegram не ответил" => "Telegram didn't answer")),
     }
 
     // Объём ping'ами: окно в PING_WINDOW штук, чтобы не ждать каждый.
@@ -818,14 +912,14 @@ async fn pq_volume(
 
 fn vol_text(v: &Vol) -> (bool, String) {
     match v {
-        Vol::Ok(u, d) => (true, format!("прошло ↑{} КБ ↓{} КБ, Telegram отвечает", kb(*u), kb(*d))),
-        Vol::Frozen(u, d) => (false, format!(
-            "данные замирают: прошло ↑{} КБ ↓{} КБ — провайдер режет по объёму", kb(*u), kb(*d)
+        Vol::Ok(u, d) => (true, tr!("прошло ↑{} КБ ↓{} КБ, Telegram отвечает" => "↑{} KB ↓{} KB passed, Telegram answers", kb(*u), kb(*d))),
+        Vol::Frozen(u, d) => (false, tr!(
+            "данные замирают: прошло ↑{} КБ ↓{} КБ — провайдер режет по объёму" => "data freezes: ↑{} KB ↓{} KB passed, the provider cuts by volume", kb(*u), kb(*d)
         )),
-        Vol::Short(_, d) => (false, format!(
-            "Cloudflare не вернул ping, запросами к Telegram прошло только {} КБ — заморозку не проверить", kb(*d)
+        Vol::Short(_, d) => (false, tr!(
+            "Cloudflare не вернул ping, запросами к Telegram прошло только {} КБ — заморозку не проверить" => "Cloudflare didn't return pings and only {} KB passed as Telegram requests, can't check for freezing", kb(*d)
         )),
-        Vol::NoTelegram(e) => (false, format!("воркер подключился, но {}", e)),
+        Vol::NoTelegram(e) => (false, tr!("воркер подключился, но {}" => "the worker connected, but {}", e)),
     }
 }
 
@@ -849,15 +943,15 @@ pub async fn check_worker(domain: &str) -> String {
                     let peer = ws.peer_ip();
                     let v = volume_check(ws).await;
                     if matches!(v, Vol::Frozen(..)) && !peer.is_empty() {
-                        lwarn!("DPI: проверка воркера — DC{} замирает через {}", dc, peer);
+                        lwarn!("DPI: проверка воркера — DC{} замирает через {}" => "DPI: worker check - DC{} freezes via {}", dc, peer);
                     }
                     vol_text(&v)
                 }
                 Err(WsError::Handshake(h)) if h.status_code == 403 => {
-                    (false, "воркер не пускает к этому DC (403) — скопируйте код воркера заново".to_string())
+                    (false, tr!("воркер не пускает к этому DC (403) — скопируйте код воркера заново" => "the worker doesn't allow this DC (403), copy the worker code again"))
                 }
-                Err(WsError::Handshake(h)) => (false, format!("воркер ответил {}", h.status_code)),
-                Err(e) => (false, format!("не подключается: {}", e.compact())),
+                Err(WsError::Handshake(h)) => (false, tr!("воркер ответил {}" => "the worker answered {}", h.status_code)),
+                Err(e) => (false, tr!("не подключается: {}" => "doesn't connect: {}", e.compact())),
             };
             (dc, ok, t0.elapsed().as_millis(), text)
         });
@@ -873,29 +967,29 @@ pub async fn check_worker(domain: &str) -> String {
     let ok_n = rows.iter().filter(|r| r.1).count();
 
     let method = match DPI_MODE.load(Ordering::Relaxed) {
-        0 => "без обхода".to_string(),
+        0 => tr!("без обхода" => "no tricks"),
         2 => {
             let i = (DPI_FIXED.load(Ordering::Relaxed).max(0) as usize).min(STRATEGIES.len() - 1);
-            STRATEGIES[i].title.to_string()
+            STRATEGIES[i].name().to_string()
         }
-        _ => WINNERS.read().get(&cache_key(&domain)).map(|i| STRATEGIES[*i].title.to_string())
-            .unwrap_or_else(|| "авто".to_string()),
+        _ => WINNERS.read().get(&cache_key(&domain)).map(|i| STRATEGIES[*i].name().to_string())
+            .unwrap_or_else(|| tr!("авто" => "auto")),
     };
-    linfo!("DPI: проверка воркера {} — данные проходят на {} из {} DC (способ «{}»)",
+    linfo!("DPI: проверка воркера {} — данные проходят на {} из {} DC (способ «{}»)" => "DPI: worker check {} - data gets through on {} of {} DCs (method \"{}\")",
         domain, ok_n, rows.len(), method);
     let mut items = vec![format!(
         "{{\"id\":\"worker\",\"title\":\"{}\",\"ok\":{},\"ms\":{},\"error\":\"{}\"}}",
-        json_escape(&format!("Способ: {}", method)),
+        json_escape(&tr!("Способ: {}" => "Method: {}", method)),
         ok_n == rows.len() && !rows.is_empty(),
         t_all.elapsed().as_millis(),
         if ok_n == rows.len() {
             String::new()
         } else {
-            json_escape("попробуйте «Проверить все способы»; если не поможет ни один — свой домен у воркера")
+            json_escape(&tr!("попробуйте «Проверить все способы»; если не поможет ни один — свой домен у воркера" => "try \"Test all methods\"; if none helps, attach your own domain to the worker"))
         }
     )];
     for (dc, ok, ms, text) in rows {
-        linfo!("DPI:   {} DC{} — {} ({} мс)", if ok { "+" } else { "-" }, dc, text, ms);
+        linfo!("DPI:   {} DC{} — {} ({} мс)" => "DPI:   {} DC{} - {} ({} ms)", if ok { "+" } else { "-" }, dc, text, ms);
         items.push(format!(
             "{{\"id\":\"dc{}\",\"title\":\"DC{}\",\"ok\":{},\"ms\":{},\"error\":\"{}\"}}",
             dc, dc, ok, ms, json_escape(&text)
@@ -936,7 +1030,7 @@ async fn echo_once(idx: usize, domain: &str, ip: Option<String>) -> Echo {
 /// Эхо-проверка способа: отдельный IP Cloudflare на каждый способ, чтобы
 /// заморозка одного не портила проверку другого; при неудачном IP — ещё один.
 async fn echo_check(idx: usize, domain: String) -> (Echo, Option<String>) {
-    let mut last = Echo::NoConnect("нет IP".into());
+    let mut last = Echo::NoConnect(tr!("нет IP" => "no IP"));
     // Сначала IP, прошедшие поиск (проверены разрезанным ClientHello),
     // случайные — только если поиск ничего не нашёл.
     let list = if STRATEGIES[idx].secure { &GOOD_IPS_TLS } else { &GOOD_IPS_HTTP };
@@ -958,7 +1052,8 @@ async fn echo_check(idx: usize, domain: String) -> (Echo, Option<String>) {
 }
 
 /// Запомнить способ и IP, прошедшие эхо-проверку.
-fn remember_echo_winner(domain: &str, idx: usize, ip: Option<String>) {
+fn remember_echo_winner(epoch: u64, domain: &str, idx: usize, ip: Option<String>) {
+    let Some(_g) = same_network(epoch) else { return };
     WINNERS.write().insert(cache_key(domain), idx);
     if let Some(ip) = ip {
         let list = if STRATEGIES[idx].secure { &GOOD_IPS_TLS } else { &GOOD_IPS_HTTP };
@@ -992,6 +1087,7 @@ pub async fn verify_worker(domain: &str, force: bool) -> bool {
         }
     }
     *LAST_VERIFY.lock() = Some(Instant::now());
+    let epoch = net_epoch();
     let started = Instant::now();
     let key = cache_key(domain);
     let order = probe_order(true);
@@ -999,21 +1095,21 @@ pub async fn verify_worker(domain: &str, force: bool) -> bool {
 
     match echo_check(current, domain.to_string()).await {
         (Echo::Unsupported, _) => {
-            lwarn!("DPI: воркер {} отказывает в /apiws — скопируйте код воркера заново", key);
+            lwarn!("DPI: воркер {} отказывает в /apiws — скопируйте код воркера заново" => "DPI: worker {} refuses /apiws - copy the worker code again", key);
             return false;
         }
         (Echo::Ok, ip) => {
-            linfo!("DPI: «{}» для {} пропускает {} КБ в обе стороны", STRATEGIES[current].title, key, VOL_BYTES / 1024);
-            remember_echo_winner(domain, current, ip);
+            linfo!("DPI: «{}» для {} пропускает {} КБ в обе стороны" => "DPI: \"{}\" for {} passes {} KB both ways", STRATEGIES[current].name(), key, VOL_BYTES / 1024);
+            remember_echo_winner(epoch, domain, current, ip);
             return false;
         }
         (Echo::Frozen(n), _) => lwarn!(
-            "DPI: «{}» для {} — данные замирают ({} КБ из {}), подбираю другой способ",
-            STRATEGIES[current].title, key, kb(n), VOL_BYTES / 1024
+            "DPI: «{}» для {} — данные замирают ({} КБ из {}), подбираю другой способ" => "DPI: \"{}\" for {} - data freezes ({} KB of {}), picking another method",
+            STRATEGIES[current].name(), key, kb(n), VOL_BYTES / 1024
         ),
         (Echo::NoConnect(e), _) => lwarn!(
-            "DPI: «{}» для {} не подключается ({}), подбираю другой способ",
-            STRATEGIES[current].title, key, e
+            "DPI: «{}» для {} не подключается ({}), подбираю другой способ" => "DPI: \"{}\" for {} doesn't connect ({}), picking another method",
+            STRATEGIES[current].name(), key, e
         ),
     }
 
@@ -1033,8 +1129,8 @@ pub async fn verify_worker(domain: &str, force: bool) -> bool {
         let Ok((idx, (res, ip))) = r else { continue };
         match res {
             Echo::Ok => passed.push((idx, ip)),
-            Echo::Frozen(n) => ldebug!("DPI: {} — «{}» замирает ({} КБ)", key, STRATEGIES[idx].title, n / 1024),
-            Echo::NoConnect(e) => ldebug!("DPI: {} — «{}» не подключается: {}", key, STRATEGIES[idx].title, e),
+            Echo::Frozen(n) => ldebug!("DPI: {} — «{}» замирает ({} КБ)" => "DPI: {} - \"{}\" freezes ({} KB)", key, STRATEGIES[idx].name(), n / 1024),
+            Echo::NoConnect(e) => ldebug!("DPI: {} — «{}» не подключается: {}" => "DPI: {} - \"{}\" doesn't connect: {}", key, STRATEGIES[idx].name(), e),
             Echo::Unsupported => {}
         }
     }
@@ -1043,14 +1139,14 @@ pub async fn verify_worker(domain: &str, force: bool) -> bool {
     passed.sort_by_key(|(i, _)| pos(*i));
     if let Some((idx, ip)) = passed.into_iter().next() {
         linfo!(
-            "DPI: для {} выбран «{}» — данные проходят ({} мс)",
-            key, STRATEGIES[idx].title, started.elapsed().as_millis()
+            "DPI: для {} выбран «{}» — данные проходят ({} мс)" => "DPI: {} now uses \"{}\" - data gets through ({} ms)",
+            key, STRATEGIES[idx].name(), started.elapsed().as_millis()
         );
-        remember_echo_winner(domain, idx, ip);
+        remember_echo_winner(epoch, domain, idx, ip);
         return true;
     }
     lwarn!(
-        "DPI: для {} ни один способ не пропускает данные дальше ~20 КБ. Поможет свой домен у воркера (Settings → Domains & Routes)",
+        "DPI: для {} ни один способ не пропускает данные дальше ~20 КБ. Поможет свой домен у воркера (Settings → Domains & Routes)" => "DPI: no method for {} passes more than ~20 KB. Attach your own domain to the worker (Settings → Domains & Routes)",
         key
     );
     false
@@ -1161,7 +1257,7 @@ static GOOD_IPS_HTTP: Lazy<RwLock<Vec<String>>> = Lazy::new(|| RwLock::new(Vec::
 static GOOD_IPS_TLS: Lazy<RwLock<Vec<String>>> = Lazy::new(|| RwLock::new(Vec::new()));
 static LAST_SCAN: Lazy<parking_lot::Mutex<Option<Instant>>> = Lazy::new(|| parking_lot::Mutex::new(None));
 static SCAN_LOCK: Lazy<tokio::sync::Mutex<()>> = Lazy::new(|| tokio::sync::Mutex::new(()));
-const GOOD_IPS_FILE: &str = "cf-good-ips.txt";
+const GOOD_IPS_FILE: &str = "cf-good-ips";
 const RESCAN_EVERY: Duration = Duration::from_secs(20 * 60);
 
 /// Лучший проверенный IP для протокола (если поиск что-то нашёл).
@@ -1196,7 +1292,7 @@ pub fn report_stall(ip: &str) {
     drop_scanned_ip(ip);
     save_good_ips();
     let empty = GOOD_IPS_HTTP.read().is_empty() || GOOD_IPS_TLS.read().is_empty();
-    lwarn!("DPI: соединение через {} замерло, IP исключён на 10 минут", ip);
+    lwarn!("DPI: соединение через {} замерло, IP исключён на 10 минут" => "DPI: connection via {} froze, the IP is excluded for 10 minutes", ip);
     // Проверяем объёмом способ воркеров (не чаще раза в 2 минуты).
     if DPI_MODE.load(Ordering::Relaxed) == 1 {
         let hosts = CF_WORKER_DOMAINS.read().clone();
@@ -1239,11 +1335,7 @@ pub fn preload_good_ips() {
 }
 
 fn good_ips_path() -> Option<std::path::PathBuf> {
-    let dir = CFPROXY.read().cache_dir.clone();
-    if dir.is_empty() {
-        return None;
-    }
-    Some(std::path::Path::new(&dir).join(GOOD_IPS_FILE))
+    memory_path(GOOD_IPS_FILE)
 }
 
 fn load_good_ips() -> Vec<String> {
@@ -1354,6 +1446,7 @@ pub async fn scan_clean_ips(extra_hosts: &[String]) -> (usize, usize, usize) {
         return (h, t, 0);
     }
     let started = Instant::now();
+    let epoch = net_epoch();
 
     let mut cands: Vec<String> = Vec::new();
     let mut push = |ip: String, v: &mut Vec<String>| {
@@ -1437,6 +1530,8 @@ pub async fn scan_clean_ips(extra_hosts: &[String]) -> (usize, usize, usize) {
         }
     }
     let (nh, nt) = (http.len(), tls.len());
+    // Искали в прошлой сети — для новой эти адреса ничего не значат.
+    let Some(_net) = same_network(epoch) else { return (nh, nt, tested) };
     if nh > 0 || nt > 0 {
         *GOOD_IPS_HTTP.write() = http;
         *GOOD_IPS_TLS.write() = tls;
@@ -1444,7 +1539,7 @@ pub async fn scan_clean_ips(extra_hosts: &[String]) -> (usize, usize, usize) {
     }
     *LAST_SCAN.lock() = Some(Instant::now());
     linfo!(
-        "DPI: IP Cloudflare — проверено {}, проходят HTTP {}, HTTPS {} (скачивание {}/{}, отправка {}/{}) ({} мс)",
+        "DPI: IP Cloudflare — проверено {}, проходят HTTP {}, HTTPS {} (скачивание {}/{}, отправка {}/{}) ({} мс)" => "DPI: Cloudflare IPs - {} checked, HTTP passes {}, HTTPS {} (download {}/{}, upload {}/{}) ({} ms)",
         tested, nh, nt, dn_h, dn_t, up_h, up_t, started.elapsed().as_millis()
     );
     (nh, nt, tested)
@@ -1466,14 +1561,6 @@ pub async fn ensure_scanned(extra_hosts: &[String]) {
 
 pub fn reset_scan_state() {
     *LAST_SCAN.lock() = None;
-}
-
-pub fn clear_good_ips() {
-    GOOD_IPS_HTTP.write().clear();
-    GOOD_IPS_TLS.write().clear();
-    if let Some(p) = good_ips_path() {
-        let _ = std::fs::remove_file(p);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1504,6 +1591,7 @@ pub async fn probe_all(domain: &str, is_worker: bool) -> String {
     } else {
         (format!("kws2.{}", domain), WS_PATH.to_string())
     };
+    let epoch = net_epoch();
     let scan_t0 = Instant::now();
     let (sh, st_, tested) = scan_clean_ips(&[host.clone()]).await;
     let scan_ms = scan_t0.elapsed().as_millis();
@@ -1532,9 +1620,9 @@ pub async fn probe_all(domain: &str, is_worker: bool) -> String {
                     let ms = t0.elapsed().as_millis();
                     let out = match res {
                         Echo::Ok => Ok(()),
-                        Echo::Frozen(n) => Err(format!("подключается, но данные замирают ({} КБ из {})", kb(n), VOL_BYTES / 1024)),
+                        Echo::Frozen(n) => Err(tr!("подключается, но данные замирают ({} КБ из {})" => "connects, but data freezes ({} KB of {})", kb(n), VOL_BYTES / 1024)),
                         Echo::NoConnect(e) => Err(e),
-                        Echo::Unsupported => Err("воркер отказывает в /apiws".to_string()),
+                        Echo::Unsupported => Err(tr!("воркер отказывает в /apiws" => "the worker refuses /apiws")),
                     };
                     return (idx, Some(out), ms, ip);
                 }
@@ -1575,24 +1663,26 @@ pub async fn probe_all(domain: &str, is_worker: bool) -> String {
     if echo {
         if let Some(i) = preferred {
             let ip = ok_ips.iter().find(|(x, _)| *x == i).and_then(|(_, ip)| ip.clone());
-            remember_echo_winner(&host, i, ip);
+            remember_echo_winner(epoch, &host, i, ip);
         }
-    } else if let Some(i) = preferred.filter(|i| STRATEGIES[*i].ip != IpMode::CleanIp) {
-        WINNERS.write().insert(key, i);
-        save_winners();
-    } else if let Some((i, _, ip)) = best {
-        WINNERS.write().insert(key, i);
-        if let Some(ip) = ip {
-            *GOOD_CLEAN_IP.write() = ip;
+    } else if let Some(_g) = same_network(epoch) {
+        if let Some(i) = preferred.filter(|i| STRATEGIES[*i].ip != IpMode::CleanIp) {
+            WINNERS.write().insert(key, i);
+            save_winners();
+        } else if let Some((i, _, ip)) = best {
+            WINNERS.write().insert(key, i);
+            if let Some(ip) = ip {
+                *GOOD_CLEAN_IP.write() = ip;
+            }
+            save_winners();
         }
-        save_winners();
     }
     results.sort_by_key(|r| r.0);
-    linfo!("DPI: проверка способов для {} — работают {} из {}, поиск IP: HTTP {}, HTTPS {} из {} ({} мс)",
+    linfo!("DPI: проверка способов для {} — работают {} из {}, поиск IP: HTTP {}, HTTPS {} из {} ({} мс)" => "DPI: method check for {} - {} of {} work, IP search: HTTP {}, HTTPS {} of {} ({} ms)",
         cache_key(&host), results.iter().filter(|r| r.1).count(), results.len(), sh, st_, tested, scan_ms);
     for (i, ok, ms, err) in &results {
-        linfo!("DPI:   {} «{}» — {} ({} мс)", if *ok { "+" } else { "-" }, STRATEGIES[*i].title,
-            if *ok { "работает" } else { err.as_str() }, ms);
+        linfo!("DPI:   {} «{}» — {} ({} мс)" => "DPI:   {} \"{}\" - {} ({} ms)", if *ok { "+" } else { "-" }, STRATEGIES[*i].name(),
+            if *ok { tr!("работает" => "works") } else { err.clone() }, ms);
     }
     let items: Vec<String> = results
         .iter()
@@ -1600,7 +1690,7 @@ pub async fn probe_all(domain: &str, is_worker: bool) -> String {
             format!(
                 "{{\"id\":\"{}\",\"title\":\"{}\",\"ok\":{},\"ms\":{},\"error\":\"{}\"}}",
                 STRATEGIES[*i].id,
-                json_escape(STRATEGIES[*i].title),
+                json_escape(STRATEGIES[*i].name()),
                 ok,
                 ms,
                 json_escape(err)
@@ -1609,16 +1699,16 @@ pub async fn probe_all(domain: &str, is_worker: bool) -> String {
         .collect();
     let scan_item = format!(
         "{{\"id\":\"scan\",\"title\":\"{}\",\"ok\":{},\"ms\":{},\"error\":\"{}\"}}",
-        json_escape(&format!("IP Cloudflare без заморозки: HTTP {}, HTTPS {} из {}", sh, st_, tested)),
+        json_escape(&tr!("IP Cloudflare без заморозки: HTTP {}, HTTPS {} из {}" => "Cloudflare IPs that don't freeze: HTTP {}, HTTPS {} of {}", sh, st_, tested)),
         sh + st_ > 0,
         scan_ms,
-        if sh + st_ > 0 { String::new() } else { json_escape("не найдено — провайдер режет все проверенные подсети") }
+        if sh + st_ > 0 { String::new() } else { json_escape(&tr!("не найдено — провайдер режет все проверенные подсети" => "none found, the provider cuts every subnet checked")) }
     );
     let mut all = vec![scan_item];
     if is_worker {
         all.push(format!(
             "{{\"id\":\"echo\",\"title\":\"{}\",\"ok\":{},\"ms\":0,\"error\":\"{}\"}}",
-            json_escape(&format!("Каждый способ проверен объёмом {} КБ через Telegram", VOL_BYTES / 1024)),
+            json_escape(&tr!("Каждый способ проверен объёмом {} КБ через Telegram" => "Every method was checked with {} KB through Telegram", VOL_BYTES / 1024)),
             true,
             String::new()
         ));
@@ -1630,7 +1720,7 @@ pub async fn probe_all(domain: &str, is_worker: bool) -> String {
 pub fn strategies_json() -> String {
     let items: Vec<String> = STRATEGIES
         .iter()
-        .map(|s| format!("{{\"id\":\"{}\",\"title\":\"{}\"}}", s.id, json_escape(s.title)))
+        .map(|s| format!("{{\"id\":\"{}\",\"title\":\"{}\"}}", s.id, json_escape(s.name())))
         .collect();
     format!("[{}]", items.join(","))
 }

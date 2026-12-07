@@ -10,10 +10,10 @@ android {
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.amurcanov.tgwsproxy"
+        applicationId = "io.github.fucksynth.tgwsproxy"
         targetSdk = 35
-        versionCode = 210
-        versionName = "2.1.0"
+        versionCode = 211
+        versionName = "2.1.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -100,7 +100,7 @@ android {
                 signingConfig = signingConfigs.getByName("release")
                 println("Ã¢Å“â€¦ Signing config applied: ${resolvedFile.absolutePath}")
             } else {
-                println("Ã¢Å¡Â Ã¯Â¸Â WARNING: Keystore not found, using debug signing")
+                println("Ã¢Å¡Â Ã¯Â¸Â WARNING: Keystore not found, release APK will be unsigned")
                 println("   Looked for: ${resolvedFile?.absolutePath ?: keyFile}")
             }
         }

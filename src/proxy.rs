@@ -3,7 +3,7 @@ use crate::config::*;
 use crate::crypto::*;
 use crate::faketls;
 use crate::ws::*;
-use crate::{ldebug, linfo, lwarn};
+use crate::{ldebug, linfo, lwarn, tr};
 use byteorder::{ByteOrder, LittleEndian};
 use rand::RngCore;
 use sha2::{Digest, Sha256};
@@ -176,7 +176,7 @@ impl WsPool {
             let mut q = state.queue.lock().await;
             while let Some(entry) = q.pop_front() {
                 let age = now - entry.created;
-                if age > WS_POOL_REUSE_MAX_AGE || entry.ws.is_closed() {
+                if age > WS_POOL_REUSE_MAX_AGE || entry.ws.is_closed() || entry.ws.is_stale() {
                     let e = entry;
                     tokio::spawn(async move {
                         e.ws.close().await;
@@ -388,7 +388,7 @@ impl WsPool {
                 let mut ready = VecDeque::with_capacity(q.len());
                 let mut expired = Vec::new();
                 while let Some(e) = q.pop_front() {
-                    if now - e.created >= WS_POOL_REUSE_MAX_AGE || e.ws.is_closed() {
+                    if now - e.created >= WS_POOL_REUSE_MAX_AGE || e.ws.is_closed() || e.ws.is_stale() {
                         expired.push(e.ws);
                     } else {
                         ready.push_back(e);
@@ -551,7 +551,7 @@ impl CfWorkerPool {
             let mut hit = None;
             while let Some(e) = bucket.pop_front() {
                 if now - e.created > CF_WORKER_POOL_MAX_AGE
-                    || e.ws.is_closed()
+                    || e.ws.is_closed() || e.ws.is_stale()
                     || crate::dpi::is_stalled_ip(&e.ws.peer_ip())
                 {
                     let ws = e.ws;
@@ -706,7 +706,7 @@ impl CfWorkerPool {
         }
         let (until, reason) = match exc {
             WsError::Handshake(h) if h.status_code == 429 => {
-                (now + (86400.0 - (now % 86400.0)), "дневной лимит запросов".to_string())
+                (now + (86400.0 - (now % 86400.0)), tr!("дневной лимит запросов" => "daily request limit"))
             }
             WsError::Handshake(h) if h.status_code >= 500 => {
                 (now + FAILURE_COOLDOWN, format!("HTTP {}", h.status_code))
@@ -729,7 +729,7 @@ impl CfWorkerPool {
         };
         ex.insert(worker_domain.to_string(), until);
         lwarn!(
-            "CF worker {} отключён на {} с: {}",
+            "CF worker {} отключён на {} с: {}" => "CF worker {} is off for {} s: {}",
             worker_domain,
             (until - now).max(1.0) as i64,
             reason
@@ -798,6 +798,35 @@ impl ProxyPools {
     }
 
     pub async fn warmup(&self, dc_opt_map: &HashMap<i32, String>) {
+        self.connect_network(dc_opt_map).await;
+        // Повторная проверка раз в 20 минут.
+        let cancel = self.cf_worker.cancel_token();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    _ = tokio::time::sleep(Duration::from_secs(20 * 60 + 5)) => {
+                        let workers = CF_WORKER_DOMAINS.read().clone();
+                        crate::dpi::ensure_scanned(&workers).await;
+                    }
+                }
+            }
+        });
+    }
+
+    /// Новая сеть: старые соединения выбрасываем и греем пулы заново.
+    pub async fn network_changed(&self, dc_opt_map: &HashMap<i32, String>) {
+        if self.cf_worker.cancel_token().is_cancelled() {
+            return;
+        }
+        self.close_all().await;
+        WS_BLACKLIST.write().clear();
+        DC_FAIL_UNTIL.write().clear();
+        IP_FAIL_UNTIL.write().clear();
+        self.connect_network(dc_opt_map).await;
+    }
+
+    async fn connect_network(&self, dc_opt_map: &HashMap<i32, String>) {
         self.ws.warmup(dc_opt_map).await;
         // Сначала ищем IP Cloudflare без заморозки (до 8 с), потом греем пул воркера.
         // Поиск идёт отдельной задачей: если он не уложился в 8 с, пул
@@ -828,19 +857,6 @@ impl ProxyPools {
                 }
             });
         }
-        // Повторная проверка раз в 20 минут.
-        let cancel = self.cf_worker.cancel_token();
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = cancel.cancelled() => return,
-                    _ = tokio::time::sleep(Duration::from_secs(20 * 60 + 5)) => {
-                        let workers = CF_WORKER_DOMAINS.read().clone();
-                        crate::dpi::ensure_scanned(&workers).await;
-                    }
-                }
-            }
-        });
     }
 
     pub async fn close_all(&self) {
@@ -932,6 +948,13 @@ pub async fn bridge_ws<R, W>(
                 _ = cancel_token_ping.cancelled() => return,
                 _ = cancel_ping.notified() => return,
                 _ = interval.tick() => {
+                    // Телефон перешёл в другую сеть: старое соединение мертво,
+                    // закрываем сразу, IP при этом не виноват.
+                    if ws_ping.is_stale() {
+                        *reason_ping.lock().await = "network changed".to_string();
+                        cancel_token_ping.cancel();
+                        return;
+                    }
                     let rx_idle = ws_ping.rx_idle_ms();
                     if let Some(t) = probe {
                         if (rx_idle as u128) < t.elapsed().as_millis() {
@@ -941,7 +964,7 @@ pub async fn bridge_ws<R, W>(
                             // загрузка фото сюда не попадает — её куски уходят.
                             let ip = ws_ping.peer_ip();
                             lwarn!(
-                                "[{}] {} соединение замерло ({} с без ответа, IP {}), переподключаю",
+                                "[{}] {} соединение замерло ({} с без ответа, IP {}), переподключаю" => "[{}] {} connection froze ({} s without an answer, IP {}), reconnecting",
                                 label_ping, dc_tag_ping, rx_idle / 1000, ip
                             );
                             *reason_ping.lock().await = "upstream: stalled".to_string();
@@ -1430,7 +1453,7 @@ async fn cfproxy_acquire_ws(
     }
 
     let m_tag = if is_media { " media" } else { "" };
-    ldebug!(" CF fallback DC{}{}: {} домен(ов)", dc, m_tag, ordered.len());
+    ldebug!(" CF fallback DC{}{}: {} домен(ов)" => " CF fallback DC{}{}: {} domain(s)", dc, m_tag, ordered.len());
 
     let mut ws: Option<RawWebSocket> = None;
     let mut chosen_domain = String::new();
@@ -1478,13 +1501,13 @@ async fn cfproxy_acquire_ws(
         Some(w) => {
             if !chosen_domain.is_empty() {
                 if crate::balancer::BALANCER.write().update_domain_for_dc(dc, &chosen_domain) {
-                    linfo!(" CF домен для DC{} -> {}", dc, chosen_domain);
+                    linfo!(" CF домен для DC{} -> {}" => " CF domain for DC{} -> {}", dc, chosen_domain);
                 }
             }
             Some((w, chosen_domain))
         }
         None => {
-            lwarn!(" CF fallback DC{}{}: все CF домены недоступны", dc, m_tag);
+            lwarn!(" CF fallback DC{}{}: все CF домены недоступны" => " CF fallback DC{}{}: no CF domain is reachable", dc, m_tag);
             None
         }
     }
@@ -1599,7 +1622,7 @@ where
             cfproxy_acquire_ws(dc, is_media, ws_path, &cancel_token).await
         {
             STATS.connections_cfproxy.fetch_add(1, Ordering::Relaxed);
-            linfo!(" DC{}{} подключен через CF", dc, m_tag);
+            linfo!(" DC{}{} подключен через CF" => " DC{}{} connected via CF", dc, m_tag);
 
             if ws.send(relay_init).await.is_ok() {
                 bridge_ws(
@@ -2155,7 +2178,7 @@ async fn serve_core<R, W>(
             None => {
                 if retry_failed_redirect && retry_all_redirects {
                     WS_BLACKLIST.write().insert(dc_key, true);
-                    lwarn!(" DC{}{} заблокирован (302)", dc, m_tag);
+                    lwarn!(" DC{}{} заблокирован (302)" => " DC{}{} blocked (302)", dc, m_tag);
                 }
                 lwarn!(" direct fallback DC{}{}", dc, m_tag);
                 let splitter_fb = MsgSplitter::new(&relay_init, proto_int);
@@ -2294,8 +2317,8 @@ pub async fn run_proxy(
     }
 
     linfo!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
-    linfo!("  TG WS Proxy запущен");
-    linfo!("  Адрес: {}:{}", host, port);
+    linfo!("  TG WS Proxy запущен" => "  TG WS Proxy started");
+    linfo!("  Адрес: {}:{}" => "  Address: {}:{}", host, port);
     linfo!("  Target DC IPs:");
     let mut dcs: Vec<i32> = dc_opt_map.keys().copied().collect();
     dcs.sort();
@@ -2328,7 +2351,7 @@ pub async fn run_proxy(
             tokio::select! {
                 _ = cancel_stats.cancelled() => return,
                 _ = interval.tick() => {
-                    linfo!(" {}", STATS.summary_ru());
+                    linfo!(" {}", STATS.summary_line());
                 }
             }
         }
