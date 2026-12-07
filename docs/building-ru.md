@@ -1,56 +1,56 @@
-# Сборка
+# сборка
 
-[ [English](building.md) | Русский ]
+[ [english](building.md) | русский ]
 
-Приложение состоит из двух частей: ядро прокси на Rust (`src/`), которое
-собирается в `libtgwsproxy.so`, и Android-приложение на Kotlin и Jetpack
-Compose (`app/`). Скрипты ниже — для Windows.
+приложение состоит из двух частей: ядро прокси на rust (`src/`), которое
+собирается в `libtgwsproxy.so`, и android-приложение на kotlin и jetpack
+compose (`app/`). скрипты ниже — для windows.
 
-## Что понадобится
+## что понадобится
 
-- Android SDK с NDK (Android Studio → SDK Manager → SDK Tools → NDK).
-  Скрипты находят SDK через `ANDROID_SDK_ROOT`, `ANDROID_HOME` или `sdk.dir`
+- android sdk с ndk (android studio → sdk manager → sdk tools → ndk).
+  скрипты находят sdk через `ANDROID_SDK_ROOT`, `ANDROID_HOME` или `sdk.dir`
   в `local.properties`.
-- Rust с [rustup.rs](https://rustup.rs). Цели под Android
+- rust с [rustup.rs](https://rustup.rs). цели под android
   (`aarch64-linux-android`, `armv7-linux-androideabi`) скрипт добавит сам.
-- JDK 17 или новее в `JAVA_HOME`.
+- jdk 17 или новее в `JAVA_HOME`.
 
-## Ядро
+## ядро
 
 ```bat
 build_so.bat
 ```
 
-Собирает ядро под arm64-v8a и armeabi-v7a и кладёт его в
-`app/src/main/jniLibs`. Запускайте заново после любой правки в `src/`.
+собирает ядро под arm64-v8a и armeabi-v7a и кладёт его в
+`app/src/main/jniLibs`. перезапускай после любой правки в `src/`.
 
-Юнит-тесты ядра (разрезание TLS и HTTP) идут без Android:
+юнит-тесты ядра (разрезание tls и http) идут без android:
 
 ```bat
 rustc --edition 2021 --test src/desync.rs -o desync-test.exe && desync-test.exe
 ```
 
-## Приложение
+## приложение
 
-Отладочная сборка под одну архитектуру:
+отладочная сборка под одну архитектуру:
 
 ```bat
 gradlew :app:assembleArm64Debug
 ```
 
-Релизные APK под все архитектуры:
+релизные apk под все архитектуры:
 
 ```bat
 build_apk.bat
 ```
 
-APK появятся в `app/release`. Варианты: `universal` (Android 5.0+), `arm64`
-(Android 7.0+) и `arm32` (Android 5.0+).
+apk появятся в `app/release`. варианты: `universal` (android 5.0+), `arm64`
+(android 7.0+) и `arm32` (android 5.0+).
 
-## Подпись
+## подпись
 
-Без ключа релизные сборки получаются неподписанными, и Android их не
-поставит. Чтобы подписывать, допишите в `local.properties`:
+без ключа релизные сборки получаются неподписанными, и android их не
+поставит. чтобы подписывать, допиши в `local.properties`:
 
 ```properties
 KEYSTORE_FILE=../release.keystore
@@ -59,21 +59,21 @@ KEY_ALIAS=...
 KEY_PASSWORD=...
 ```
 
-Ключ и `local.properties` в репозиторий не кладите. Все релизы должны быть
-подписаны одним и тем же ключом, иначе Android не поставит обновление
+ключ и `local.properties` в репу не кидай. все релизы должны быть
+подписаны одним и тем же ключом, иначе android не поставит обновление
 поверх старой версии и обновление из приложения перестанет работать.
 
-## Скриншоты
+## скриншоты
 
-Скриншоты для README делает тест на Robolectric и Roborazzi, без телефона
+скриншоты для readme делает тест на robolectric и roborazzi, без телефона
 и эмулятора:
 
 ```bat
 gradlew :app:testArm64DebugUnitTest --tests com.amurcanov.tgwsproxy.ScreensTest
 ```
 
-Они сохраняются в `docs/screenshots/en` и `docs/screenshots/ru`.
+они сохраняются в `docs/screenshots/en` и `docs/screenshots/ru`.
 
-## Релизы
+## релизы
 
-См. [releasing-ru.md](releasing-ru.md).
+см. [releasing-ru.md](releasing-ru.md).

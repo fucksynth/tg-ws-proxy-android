@@ -56,7 +56,7 @@ jobs:
           gh release create "$VERSION" dist/tgwsproxy-"$VERSION"-{arm64,universal,armv7}.apk \
             --draft \
             --target "$(git rev-parse HEAD~1)" \
-            --title "TG WS Proxy Android $VERSION" \
+            --title "tg ws proxy android $VERSION" \
             --notes-file notes.md
 
       - name: Delete the temporary branches.
