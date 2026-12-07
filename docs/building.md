@@ -76,8 +76,4 @@ They are written to `docs/screenshots/en` and `docs/screenshots/ru`.
 
 ## Releases
 
-1. Raise `versionCode` and `versionName` in `app/build.gradle.kts`.
-2. Build and sign the APKs.
-3. Create a release with the tag `vX.Y.Z` and attach the APKs. Keep `arm64`,
-   `armv7` or `universal` in the file names: the app picks the file for the
-   phone by these words.
+See [releasing.md](releasing.md).

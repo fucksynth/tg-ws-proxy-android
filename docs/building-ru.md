@@ -76,8 +76,4 @@ gradlew :app:testArm64DebugUnitTest --tests com.amurcanov.tgwsproxy.ScreensTest
 
 ## Релизы
 
-1. Поднимите `versionCode` и `versionName` в `app/build.gradle.kts`.
-2. Соберите и подпишите APK.
-3. Создайте релиз с тегом `vX.Y.Z` и приложите APK. В именах файлов
-   оставляйте `arm64`, `armv7` или `universal`: по этим словам приложение
-   выбирает файл под телефон.
+См. [releasing-ru.md](releasing-ru.md).

@@ -1,0 +1,66 @@
+name: Draft release
+
+# tools/release/release.py pushes the signed APKs to signed/X.Y.Z. They become
+# a draft release; it is published by hand (docs/releasing.md).
+
+on:
+  push:
+    branches: ['signed/**']
+
+permissions:
+  contents: write
+
+env:
+  # SHA-256 of the release certificate. An APK signed with another key
+  # wouldn't install over the previous version.
+  CERT: 55e560bf8c266535608089fbc8a56658b6fe6b1bec5dfd2664f34b02e43eecef
+
+jobs:
+  draft:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+
+      - name: Check the signatures.
+        run: |
+          VERSION="${GITHUB_REF#refs/heads/signed/}"
+          [[ "$VERSION" =~ ^[0-9]+(\.[0-9]+){1,3}$ ]]
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          SIGNER="$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -n 1)"
+          for a in arm64 universal armv7; do
+            "$SIGNER" verify --print-certs "dist/tgwsproxy-$VERSION-$a.apk" | tee certs.txt
+            grep -q "certificate SHA-256 digest: $CERT" certs.txt
+          done
+
+      - name: Make the draft.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # A draft of this version made before goes; a published one stays.
+          if DRAFT="$(gh release view "$VERSION" --json isDraft --jq .isDraft 2>/dev/null)"; then
+            if [ "$DRAFT" = "true" ]; then
+              gh release delete "$VERSION" --yes
+            else
+              echo "$VERSION is published already."
+              exit 1
+            fi
+          fi
+          {
+            cat "docs/releases/$VERSION.md"
+            echo
+            echo "commits: https://github.com/$GITHUB_REPOSITORY/commits/$VERSION"
+          } > notes.md
+          # The tag goes to the commit the APKs were built from.
+          gh release create "$VERSION" dist/tgwsproxy-"$VERSION"-{arm64,universal,armv7}.apk \
+            --draft \
+            --target "$(git rev-parse HEAD~1)" \
+            --title "TG WS Proxy Android $VERSION" \
+            --notes-file notes.md
+
+      - name: Delete the temporary branches.
+        run: |
+          for b in release unsigned signed; do
+            git push origin --delete "$b/$VERSION" || true
+          done

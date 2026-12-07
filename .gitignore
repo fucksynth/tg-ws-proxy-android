@@ -37,3 +37,4 @@ Thumbs.db
 out/
 desync-test.exe
 desync-test.pdb
+__pycache__/
